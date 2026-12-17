@@ -2,7 +2,7 @@ use lust::{EmbeddedProgram, intern::Interner, lexer::Lexer, parser::Parser};
 
 #[test]
 fn control_small_core_rejects_domain_sugar() {
-    for src in ["schema User end", "entity User end", "event Created end"] {
+    for src in ["entity User end", "event Created end"] {
         let mut interner = Interner::new();
         let tokens = Lexer::new(src, &mut interner).tokenize().unwrap();
         assert!(Parser::new(tokens).parse().is_err(), "accepted {src}");

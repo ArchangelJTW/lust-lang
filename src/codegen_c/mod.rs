@@ -1302,7 +1302,7 @@ LUST_DEFINE_ARRAY(str, LustStr)
 
 /* ---- Print helpers ---- */
 static inline void __lust_println_i64(int64_t v) { printf("%" PRId64 "\n", v); }
-static inline void __lust_println_f64(double v) { printf("%.15g\n", v); }
+static inline void __lust_println_f64(double v) { printf("%.17g\n", v); }
 static inline void __lust_println_bool(bool v) { puts(v ? "true" : "false"); }
 static inline void __lust_println_str(LustStr s) { fwrite(s.ptr, 1, s.len, stdout); putchar('\n'); }
 

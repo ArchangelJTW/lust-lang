@@ -11,7 +11,7 @@ exclude = ["examples/rust-extension/extensions/**", "tree-sitter-lust", "tests/c
 
 [package]
 name = "lust-rs"
-version = "3.5.9"
+version = "3.6.0"
 edition = "2024"
 include = [
   "/src/**",
@@ -209,7 +209,7 @@ hashbrown = { version = "0.17.1", default-features = false, features = [
 ] }
 foldhash = { version = "0.2.0", default-features = false }
 libm = { version = "0.2.16", default-features = false }
-lust-macros = { path = "crates/lust-macros", version = "0.1.3", optional = true }
+lust-macros = { path = "crates/lust-macros", version = "0.1.4", optional = true }
 regex = { version = "1.13.1", optional = true }
 regex-automata = { version = "0.4.18", default-features = false, features = ["std", "dfa-onepass", "dfa-search", "syntax", "hybrid"], optional = true }
 rand = { version = "0.10.2", optional = true }

@@ -180,6 +180,7 @@ fn __w18_linux_worker() {
 }
 
 #[test]
+#[ignore = "requires Linux cgroups v2 delegation / root"]
 fn test_w18_cgroups_v2_kills_setsid_grandchild_and_enforces_limits() {
     let dir_path = std::env::temp_dir().join(format!("lust_w18_cg_test_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir_path);
@@ -275,6 +276,7 @@ fn test_w18_seccomp_bpf_blocks_dangerous_syscalls_with_eperm() {
 }
 
 #[test]
+#[ignore = "requires Linux userns / CAP_SYS_ADMIN"]
 fn test_w18_net_namespace_isolates_network_and_blocks_inet_sockets() {
     let parent_ns = fs::read_link("/proc/self/ns/net")
         .expect("parent net ns")

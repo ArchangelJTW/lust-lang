@@ -151,6 +151,7 @@ fn run_qemu_with_watchdog(elf_path: &Path) -> (i32, String, String) {
 }
 
 #[test]
+#[ignore = "requires qemu-system-riscv32 installed"]
 fn test_w18_rv32_live_qemu_execution_and_replay_parity() {
     assert!(
         Path::new(QEMU_RV32_BIN).exists(),

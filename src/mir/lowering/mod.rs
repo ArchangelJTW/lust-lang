@@ -2339,7 +2339,9 @@ impl<'a> AstLowering<'a> {
                                     let ty = Some(self.operand_definite_mir_type(&op));
                                     (op, ty)
                                 };
-                                if let Some(MirType::Option(inner)) = scrutinee_ty {
+                                if let Some(MirType::Option(inner)) = scrutinee_ty
+                                    && matches!(&*inner, MirType::Struct(_))
+                                {
                                     let opt_ty = MirType::Option(inner.clone());
                                     let opt_tmp = self.current_fn.add_local(None, opt_ty, true, span);
                                     self.known_typed_locals.insert(opt_tmp);
@@ -2391,7 +2393,9 @@ impl<'a> AstLowering<'a> {
                             let ty = Some(self.operand_definite_mir_type(&op));
                             (op, ty)
                         };
-                        if let Some(MirType::Option(inner)) = scrutinee_ty {
+                        if let Some(MirType::Option(inner)) = scrutinee_ty
+                            && matches!(&*inner, MirType::Struct(_))
+                        {
                             let opt_ty = MirType::Option(inner);
                             let opt_tmp = self.current_fn.add_local(None, opt_ty, true, span);
                             self.known_typed_locals.insert(opt_tmp);
@@ -2640,7 +2644,9 @@ impl<'a> AstLowering<'a> {
                         let ty = Some(self.operand_definite_mir_type(&op));
                         (op, ty)
                     };
-                    if let Some(MirType::Option(inner)) = scrutinee_ty {
+                    if let Some(MirType::Option(inner)) = scrutinee_ty
+                        && matches!(&*inner, MirType::Struct(_))
+                    {
                         let opt_ty = MirType::Option(inner);
                         let opt_tmp = self.current_fn.add_local(None, opt_ty, true, span);
                         self.known_typed_locals.insert(opt_tmp);
@@ -2866,7 +2872,9 @@ impl<'a> AstLowering<'a> {
             ));
             return Ok(Operand::Move(Place::Local(temp)));
         }
-        Ok(arg_op)
+        Err(MirLowerError::UnlowerableExpression(
+            "Option.Some for non-struct payload is not supported in MIR lowering".into(),
+        ))
     }
 
     pub fn lower_expr_with_expected(

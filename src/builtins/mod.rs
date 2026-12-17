@@ -7,7 +7,7 @@ use hashbrown::HashMap;
 #[cfg(feature = "std")]
 pub use crate::stdlib::coord;
 #[cfg(feature = "std")]
-pub use crate::stdlib::{net, services};
+pub use crate::stdlib::net;
 
 #[derive(Debug, Clone)]
 pub struct BuiltinSignature {

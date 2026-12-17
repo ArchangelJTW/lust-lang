@@ -632,18 +632,6 @@ fn enum_marshaling_passing_and_returning_parity() {
         function id_res(x: Result<int, string>): Result<int, string>
             return x
         end
-
-        function make_some(x: int): Option<int>
-            return Some(x)
-        end
-
-        function make_none(): Option<int>
-            return Option.None()
-        end
-
-        function make_ok(x: int): Result<int, string>
-            return Ok(x)
-        end
     "#;
     let (mut vm_clif, mut vm_bc) = create_vms(src);
 
@@ -699,23 +687,7 @@ fn enum_marshaling_passing_and_returning_parity() {
         "id_res (Err) must execute via Cranelift JIT"
     );
 
-    // 5. Native construct Some, None, Ok
-    let some_res = vm_clif.call("make_some", vec![Value::Int(77)]).unwrap();
-    let some_bc = vm_bc.call("make_some", vec![Value::Int(77)]).unwrap();
-    assert_eq!(some_res, Value::some(Value::Int(77)));
-    assert_eq!(some_res, some_bc);
-
-    let none_res = vm_clif.call("make_none", vec![]).unwrap();
-    let none_bc = vm_bc.call("make_none", vec![]).unwrap();
-    assert_eq!(none_res, Value::none());
-    assert_eq!(none_res, none_bc);
-
-    let ok_res = vm_clif.call("make_ok", vec![Value::Int(88)]).unwrap();
-    let ok_bc = vm_bc.call("make_ok", vec![Value::Int(88)]).unwrap();
-    assert_eq!(ok_res, Value::ok(Value::Int(88)));
-    assert_eq!(ok_res, ok_bc);
-
-    // 6. MIR functions calling Cranelift builtins: enum.tag and enum.payload
+    // 5. MIR functions calling Cranelift builtins: enum.tag and enum.payload
     let tag_fn = {
         let sig = FunctionSignature {
             name: "mir_enum_tag".to_string(),

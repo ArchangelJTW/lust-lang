@@ -59,8 +59,8 @@ fn cargo_toml_hygiene_and_optional_deps() {
         .map(|v| v.as_str().expect("feature string"))
         .collect();
     assert!(
-        default_features.contains(&"cli-mimalloc"),
-        "default features must include cli-mimalloc"
+        !default_features.contains(&"cli-mimalloc"),
+        "default features must keep cli-mimalloc opt-in"
     );
 
     let std_features: Vec<&str> = features["std"]

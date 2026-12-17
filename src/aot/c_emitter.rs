@@ -165,8 +165,8 @@ fn emit_runtime_preamble(out: &mut String, opts: &CEmitterOptions) {
         "/* Output Helpers */\n\
          static inline void __lust_print_int(int64_t v) { printf(\"%lld\", (long long)v); }\n\
          static inline void __lust_println_int(int64_t v) { printf(\"%lld\\n\", (long long)v); }\n\
-         static inline void __lust_print_float(double v) { printf(\"%g\", v); }\n\
-         static inline void __lust_println_float(double v) { printf(\"%g\\n\", v); }\n\
+         static inline void __lust_print_float(double v) { printf(\"%.17g\", v); }\n\
+         static inline void __lust_println_float(double v) { printf(\"%.17g\\n\", v); }\n\
          static inline void __lust_print_str(const char* s) { if (s) fputs(s, stdout); }\n\
          static inline void __lust_println_str(const char* s) { if (s) puts(s); else puts(\"\"); }\n\
          static inline void __lust_print_bool(bool b) { fputs(b ? \"true\" : \"false\", stdout); }\n\

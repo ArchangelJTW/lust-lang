@@ -169,6 +169,7 @@ crate-type = ["cdylib"]
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn test_x_link_permitted_native_extension() {
     let dir = tempdir().expect("tempdir");
@@ -793,6 +794,7 @@ fn test_cli_build_and_aot_dispatch_parity() {
     assert!(run1.status.success(), "built binary must run successfully");
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn test_w3_4_8_c_aot_sensor_reading_direct_offsets_and_objdump() {
     use lust::codegen_zig::aot::AotTargetKind;

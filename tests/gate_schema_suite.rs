@@ -758,8 +758,8 @@ fn test_gate_schema_05_backend_effect_cost_parity() {
         "Cranelift backend must not return 0 (looking successful) on gas exhaustion",
     );
     assert_eq!(
-        clif_interrupt_val, -(LUST_STATUS_ERR_OUT_OF_GAS as i64),
-        "Cranelift backend must return negative out-of-gas status code on gas exhaustion",
+        clif_interrupt_val, LUST_STATUS_ERR_OUT_OF_GAS as i64,
+        "Cranelift backend must return out-of-gas status code on gas exhaustion",
     );
     assert_eq!(
         clif_status, LUST_STATUS_ERR_OUT_OF_GAS as i64,

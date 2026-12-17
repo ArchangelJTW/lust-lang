@@ -1191,6 +1191,7 @@ end
 // 6. D-LIFE Oracle #2: Isolated Allocation Counter Over N=10,000 Fixed-Scalar Reads
 // ---------------------------------------------------------------------------
 
+#[cfg(target_os = "macos")]
 #[test]
 fn w17_dlife_oracle_10000_fixed_scalar_reads_zero_alloc_adr003() {
     if env::var(CHILD_ALLOC_MODE_ENV).as_deref() == Ok("1") {

@@ -73,23 +73,17 @@ pub fn check_vm_net_capability(vm: &VM, module_name: &str) -> Result<(), NetErro
 #[derive(Debug, Clone)]
 pub struct CancelToken {
     cancelled: Arc<AtomicBool>,
-    #[cfg(feature = "net-services")]
-    notify: Arc<tokio::sync::Notify>,
 }
 
 impl CancelToken {
     pub fn new() -> Self {
         Self {
             cancelled: Arc::new(AtomicBool::new(false)),
-            #[cfg(feature = "net-services")]
-            notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
-        #[cfg(feature = "net-services")]
-        self.notify.notify_waiters();
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -101,17 +95,6 @@ impl CancelToken {
             Err(NetError::Cancelled("operation cancelled".to_string()))
         } else {
             Ok(())
-        }
-    }
-
-    #[cfg(feature = "net-services")]
-    pub async fn cancelled(&self) {
-        loop {
-            let notified = self.notify.notified();
-            if self.is_cancelled() {
-                return;
-            }
-            notified.await;
         }
     }
 }

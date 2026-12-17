@@ -5,13 +5,6 @@ members = [
   "crates/lust-macros",
   "crates/lust-fuzz",
   "crates/lust-tokio",
-  "crates/lust-telemetry-metrics",
-  "crates/lust-telemetry-otel",
-  "crates/lust-telemetry-prometheus",
-  "crates/lust-telemetry-tracing",
-  "crates/lust-napi",
-  "crates/lust-napi-rs",
-  "crates/lust-wasi-runner",
   "crates/lust-aot-rt",
 ]
 exclude = ["examples/rust-extension/extensions/**", "tree-sitter-lust", "tests/compile_fail/fs_gate"]
@@ -59,18 +52,9 @@ name = "lust"
 crate-type = ["rlib", "cdylib"]
 
 [features]
-default = ["std", "cranelift", "packages", "bindgen", "net-services", "cli-mimalloc"]
+default = ["std", "cranelift", "packages", "bindgen"]
 cli-mimalloc = ["dep:mimalloc"]
 bindgen = ["std"]
-net-services = [
-  "std",
-  "dep:tokio",
-  "dep:hyper",
-  "dep:hyper-util",
-  "dep:http-body-util",
-  "dep:bytes",
-  "dep:rusqlite",
-]
 test-deopt = ["std", "cranelift"]
 std = [
   "dep:toml",
@@ -120,18 +104,9 @@ telemetry-all = ["telemetry-vm", "telemetry-jit", "telemetry-effects", "telemetr
 wasi = ["std"]
 wasi-p2 = ["wasi"]
 
-# Wave 17 opt-in real-backend features (strictly opt-in; never in default/std/net-services)
+# Optional Cranelift JIT & Object AOT features
 jit = ["std", "cranelift"]
 cranelift-aot = ["jit", "cranelift", "dep:cranelift-object", "cranelift-codegen/all-native-arch"]
-telemetry-exporters = [
-  "std",
-  "dep:metrics",
-  "dep:opentelemetry",
-  "dep:opentelemetry_sdk",
-  "dep:prometheus",
-]
-svc-reqwest = ["std", "dep:reqwest"]
-svc-sqlx = ["std", "dep:sqlx"]
 
 [[bin]]
 name = "lust"
@@ -254,18 +229,6 @@ cranelift-object = { version = "0.137.1", optional = true }
 log = { version = "0.4", optional = true }
 tempfile = { version = "3.27.0", optional = true }
 mimalloc = { version = "0.1.52", default-features = false, optional = true }
-tokio = { version = "1.53.1", optional = true, features = ["net", "io-util", "rt", "rt-multi-thread", "sync", "time", "macros"] }
-hyper = { version = "1.12.0", optional = true, features = ["http1", "client", "server"] }
-hyper-util = { version = "0.1.21", optional = true, features = ["tokio", "http1", "client-legacy", "server"] }
-http-body-util = { version = "0.1.5", optional = true }
-bytes = { version = "1.12.1", optional = true }
-rusqlite = { version = "0.33.0", optional = true }
-metrics = { version = "0.24.6", optional = true }
-opentelemetry = { version = "0.33.1", optional = true }
-opentelemetry_sdk = { version = "0.33.1", features = ["testing", "experimental_metrics_custom_reader"], optional = true }
-prometheus = { version = "0.14.0", optional = true }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"], optional = true }
-sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite"], optional = true }
 
 [build-dependencies]
 

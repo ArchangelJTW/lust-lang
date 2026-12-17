@@ -376,8 +376,6 @@ impl VM {
         }
         #[cfg(feature = "std")]
         crate::stdlib::coord::register_builtins(&mut vm);
-        #[cfg(feature = "std")]
-        crate::stdlib::services::register_builtins(&mut vm);
         super::channel::register_builtins(&mut vm);
         vm.register_jit_intrinsics();
 

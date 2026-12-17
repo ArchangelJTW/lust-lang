@@ -255,6 +255,7 @@ fn test_j_multiarch_verify_target_abi_layout_matrix() {
 // =============================================================================
 
 #[test]
+#[ignore = "requires wasm32-wasip1 rustup target installed"]
 fn test_offline_target_sysroot_detection_matrix() {
     // Target classification helpers
     assert!(is_nostd_target("wasm32-unknown-unknown"));
@@ -361,6 +362,7 @@ fn test_offline_compile_native_host_rust_aot_and_execute() {
 // =============================================================================
 
 #[test]
+#[ignore = "requires wasm32-wasip1 rustup target installed"]
 fn test_offline_compile_wasm32_wasip1_rust_aot_api_and_cli() {
     let tmp = tempdir().expect("tempdir");
 
@@ -499,6 +501,7 @@ fn test_offline_compile_wasm32_unknown_unknown_nostd_cdylib_rust_aot() {
 // =============================================================================
 
 #[test]
+#[ignore = "requires cross-compilation rustup targets installed"]
 fn test_uninstalled_targets_generate_nostd_rs_with_static_slab_and_deterministic_status() {
     let tmp = tempdir().expect("tempdir");
     let script = tmp.path().join("mcu_firmware.lust");

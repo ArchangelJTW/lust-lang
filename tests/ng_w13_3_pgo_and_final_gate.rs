@@ -395,6 +395,7 @@ fn test_build_pgo_dry_run_contracts_for_instrumented_and_sample_modes() {
 // =============================================================================
 
 #[test]
+#[ignore = "requires rustup llvm-tools component (llvm-profdata)"]
 fn test_rustc_1_100_pgo_toolchain_and_sysroot_llvm_profdata() {
     let help = Command::new("rustc")
         .args(["-C", "help"])

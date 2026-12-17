@@ -152,6 +152,7 @@ fn run_qemu_with_watchdog(elf_path: &Path) -> (i32, String, String) {
 }
 
 #[test]
+#[ignore = "requires qemu-system-arm installed"]
 fn test_w18_dst_t3_live_arm_qemu_execution_and_replay_parity() {
     assert!(
         Path::new(QEMU_ARM_BIN).exists(),

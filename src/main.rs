@@ -1578,7 +1578,7 @@ fn build_command(args: &[String]) {
         eprintln!("       lust build [options] <entry.lust>");
         eprintln!();
         eprintln!("OPTIONS:");
-        eprintln!("    --backend <name>          Backend compiler: zig (default), rust, mir-zig, mir");
+        eprintln!("    --backend <name>          Backend compiler: c (default), rust, zig, mir-c, mir-zig, mir, cranelift-aot");
         eprintln!("    -o, --output <path>       Specify output binary or library path");
         eprintln!("    --cdylib, --dylib         Build dynamic shared library (.dylib, .so, .dll)");
         eprintln!("    --staticlib               Build static library (.a, .lib)");
@@ -1604,7 +1604,7 @@ fn build_command(args: &[String]) {
     }
 
     let mut entry_file: Option<String> = None;
-    let mut backend = "zig".to_string();
+    let mut backend = "c".to_string();
     let mut backend_explicit = false;
     let mut output_bin = None;
     let mut emit_zig = false;

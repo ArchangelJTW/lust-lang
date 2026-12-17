@@ -941,6 +941,49 @@ pub fn load_local_module(
     vm: &mut VM,
     build: &LocalBuildOutput,
 ) -> Result<LoadedRustModule, LocalModuleError> {
+    if !build.library_path.exists() {
+        return Err(LocalModuleError::MissingExternalLibrary(
+            build.library_path.clone(),
+        ));
+    }
+    let probe_lib = unsafe { Library::new(&build.library_path) }.map_err(|e| {
+        LocalModuleError::BadSymbols {
+            path: build.library_path.clone(),
+            message: format!("failed to load dynamic library: {e}"),
+        }
+    })?;
+    let has_manifest = unsafe {
+        probe_lib
+            .get::<unsafe extern "C" fn() -> *const LustExtManifestV1Raw>(b"lust_ext_manifest_v1\0")
+            .is_ok()
+    };
+    let has_legacy = unsafe {
+        probe_lib
+            .get::<unsafe extern "C" fn(*mut VM) -> bool>(b"lust_extension_register\0")
+            .is_ok()
+    };
+    if has_legacy && !has_manifest {
+        let lib_arc = Arc::new(probe_lib);
+        unsafe {
+            let register = lib_arc
+                .get::<unsafe extern "C" fn(*mut VM) -> bool>(b"lust_extension_register\0")
+                .map_err(|_| LocalModuleError::RegisterSymbolMissing(build.name.clone()))?;
+            vm.push_export_prefix(&build.name);
+            let success = register(vm as *mut VM);
+            vm.pop_export_prefix();
+            if !success {
+                return Err(LocalModuleError::RegisterFailed(build.name.clone()));
+            }
+        }
+        // Keep the dynamic library mapped so registered native closures stay valid.
+        let _ = Arc::into_raw(Arc::clone(&lib_arc));
+        return Ok(LoadedRustModule {
+            name: build.name.clone(),
+            library: lib_arc,
+        });
+    }
+    drop(probe_lib);
+
     let verified = load_and_verify_extension(&build.library_path)?;
     let lib_arc = Arc::new(verified.library);
 

@@ -905,7 +905,7 @@ dependencies = [
 
 [[package]]
 name = "lust-analyzer"
-version = "0.7.9"
+version = "0.7.10"
 dependencies = [
  "hashbrown 0.17.1",
  "lust-rs",
@@ -936,7 +936,7 @@ dependencies = [
 
 [[package]]
 name = "lust-rs"
-version = "3.6.0"
+version = "3.6.1"
 dependencies = [
  "console_error_panic_hook",
  "cranelift-codegen",

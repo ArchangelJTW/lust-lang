@@ -49,7 +49,95 @@ pub struct LustExtHostV1 {
         out_ptr: *mut *mut u8,
     ) -> i32,
     pub host_free_value_bytes: unsafe extern "C" fn(ctx: *mut core::ffi::c_void, ptr: *mut u8, len: usize),
+    // --- Extended v1 host vtable (backwards-compatible via struct_size) ---
+    pub call_value: unsafe extern "C" fn(
+        ctx: *mut core::ffi::c_void,
+        fn_handle: u64,
+        args: *const LustExtVal,
+        args_len: usize,
+        out_val: *mut LustExtVal,
+    ) -> i32,
+    pub value_clone: unsafe extern "C" fn(ctx: *mut core::ffi::c_void, handle: u64, out_handle: *mut u64) -> i32,
+    pub value_release: unsafe extern "C" fn(ctx: *mut core::ffi::c_void, handle: u64) -> i32,
+    pub value_kind: unsafe extern "C" fn(ctx: *mut core::ffi::c_void, handle: u64, out_kind: *mut u32) -> i32,
+    pub array_new: unsafe extern "C" fn(ctx: *mut core::ffi::c_void, out_handle: *mut u64) -> i32,
+    pub array_len: unsafe extern "C" fn(ctx: *mut core::ffi::c_void, handle: u64, out_len: *mut usize) -> i32,
+    pub array_get: unsafe extern "C" fn(
+        ctx: *mut core::ffi::c_void,
+        handle: u64,
+        index: usize,
+        out_val: *mut LustExtVal,
+    ) -> i32,
+    pub array_push: unsafe extern "C" fn(
+        ctx: *mut core::ffi::c_void,
+        handle: u64,
+        val: *const LustExtVal,
+    ) -> i32,
+    pub map_new: unsafe extern "C" fn(ctx: *mut core::ffi::c_void, out_handle: *mut u64) -> i32,
+    pub map_get: unsafe extern "C" fn(
+        ctx: *mut core::ffi::c_void,
+        handle: u64,
+        key: *const core::ffi::c_char,
+        out_val: *mut LustExtVal,
+    ) -> i32,
+    pub map_set: unsafe extern "C" fn(
+        ctx: *mut core::ffi::c_void,
+        handle: u64,
+        key: *const core::ffi::c_char,
+        val: *const LustExtVal,
+    ) -> i32,
+    pub register_struct: unsafe extern "C" fn(
+        ctx: *mut core::ffi::c_void,
+        name: *const core::ffi::c_char,
+        field_names: *const *const core::ffi::c_char,
+        field_types: *const *const core::ffi::c_char,
+        fields_len: usize,
+    ) -> i32,
+    pub struct_new: unsafe extern "C" fn(
+        ctx: *mut core::ffi::c_void,
+        type_name: *const core::ffi::c_char,
+        out_handle: *mut u64,
+    ) -> i32,
+    pub struct_get_field: unsafe extern "C" fn(
+        ctx: *mut core::ffi::c_void,
+        handle: u64,
+        field: *const core::ffi::c_char,
+        out_val: *mut LustExtVal,
+    ) -> i32,
+    pub struct_set_field: unsafe extern "C" fn(
+        ctx: *mut core::ffi::c_void,
+        handle: u64,
+        field: *const core::ffi::c_char,
+        val: *const LustExtVal,
+    ) -> i32,
+    pub option_some: unsafe extern "C" fn(
+        ctx: *mut core::ffi::c_void,
+        val: *const LustExtVal,
+        out_handle: *mut u64,
+    ) -> i32,
+    pub option_none: unsafe extern "C" fn(ctx: *mut core::ffi::c_void, out_handle: *mut u64) -> i32,
+    pub result_ok: unsafe extern "C" fn(
+        ctx: *mut core::ffi::c_void,
+        val: *const LustExtVal,
+        out_handle: *mut u64,
+    ) -> i32,
+    pub result_err: unsafe extern "C" fn(
+        ctx: *mut core::ffi::c_void,
+        val: *const LustExtVal,
+        out_handle: *mut u64,
+    ) -> i32,
 }
+
+pub const LUST_EXT_VAL_KIND_NIL: u32 = 0;
+pub const LUST_EXT_VAL_KIND_BOOL: u32 = 1;
+pub const LUST_EXT_VAL_KIND_INT: u32 = 2;
+pub const LUST_EXT_VAL_KIND_FLOAT: u32 = 3;
+pub const LUST_EXT_VAL_KIND_STRING: u32 = 4;
+pub const LUST_EXT_VAL_KIND_ARRAY: u32 = 5;
+pub const LUST_EXT_VAL_KIND_MAP: u32 = 6;
+pub const LUST_EXT_VAL_KIND_STRUCT: u32 = 7;
+pub const LUST_EXT_VAL_KIND_ENUM: u32 = 8;
+pub const LUST_EXT_VAL_KIND_FUNCTION: u32 = 9;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +148,8 @@ pub enum LustExtValTag {
     Float = 3,
     String = 4,
     Handle = 5,
+    /// Opaque handle to a host VM `Value` (closure, array, map, struct, enum, etc.)
+    ValueHandle = 6,
 }
 
 #[repr(C)]

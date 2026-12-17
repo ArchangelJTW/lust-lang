@@ -2020,7 +2020,11 @@ fn build_command(args: &[String]) {
             if let Ok(dep_res) = resolve_dependencies(&config, project_dir) {
                 if let Ok(prepared) = prepare_rust_dependencies(&dep_res, project_dir) {
                     for dep in prepared {
-                        link_libraries.push(dep.build.library_path);
+                        // Only auto-link narrow C-ABI extensions into AOT binaries;
+                        // VM-only `lust_extension_register` extensions aren't linkable in AOT.
+                        if lust::packages::load_and_verify_extension(&dep.build.library_path).is_ok() {
+                            link_libraries.push(dep.build.library_path);
+                        }
                     }
                 }
             }

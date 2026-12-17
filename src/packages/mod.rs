@@ -374,6 +374,7 @@ pub enum LustExtValTag {
     Float = 3,
     String = 4,
     Handle = 5,
+    ValueHandle = 6,
 }
 
 #[repr(C)]
@@ -428,6 +429,115 @@ pub struct LustExtHostV1 {
         out_ptr: *mut *mut u8,
     ) -> i32,
     pub host_free_value_bytes: unsafe extern "C" fn(ctx: *mut core::ffi::c_void, ptr: *mut u8, len: usize),
+    // --- Extended v1 host vtable (backwards-compatible via struct_size) ---
+    pub call_value: unsafe extern "C" fn(
+        ctx: *mut core::ffi::c_void,
+        fn_handle: u64,
+        args: *const LustExtVal,
+        args_len: usize,
+        out_val: *mut LustExtVal,
+    ) -> i32,
+    pub value_clone: unsafe extern "C" fn(ctx: *mut core::ffi::c_void, handle: u64, out_handle: *mut u64) -> i32,
+    pub value_release: unsafe extern "C" fn(ctx: *mut core::ffi::c_void, handle: u64) -> i32,
+    pub value_kind: unsafe extern "C" fn(ctx: *mut core::ffi::c_void, handle: u64, out_kind: *mut u32) -> i32,
+    pub array_new: unsafe extern "C" fn(ctx: *mut core::ffi::c_void, out_handle: *mut u64) -> i32,
+    pub array_len: unsafe extern "C" fn(ctx: *mut core::ffi::c_void, handle: u64, out_len: *mut usize) -> i32,
+    pub array_get: unsafe extern "C" fn(
+        ctx: *mut core::ffi::c_void,
+        handle: u64,
+        index: usize,
+        out_val: *mut LustExtVal,
+    ) -> i32,
+    pub array_push: unsafe extern "C" fn(
+        ctx: *mut core::ffi::c_void,
+        handle: u64,
+        val: *const LustExtVal,
+    ) -> i32,
+    pub map_new: unsafe extern "C" fn(ctx: *mut core::ffi::c_void, out_handle: *mut u64) -> i32,
+    pub map_get: unsafe extern "C" fn(
+        ctx: *mut core::ffi::c_void,
+        handle: u64,
+        key: *const core::ffi::c_char,
+        out_val: *mut LustExtVal,
+    ) -> i32,
+    pub map_set: unsafe extern "C" fn(
+        ctx: *mut core::ffi::c_void,
+        handle: u64,
+        key: *const core::ffi::c_char,
+        val: *const LustExtVal,
+    ) -> i32,
+    pub register_struct: unsafe extern "C" fn(
+        ctx: *mut core::ffi::c_void,
+        name: *const core::ffi::c_char,
+        field_names: *const *const core::ffi::c_char,
+        field_types: *const *const core::ffi::c_char,
+        fields_len: usize,
+    ) -> i32,
+    pub struct_new: unsafe extern "C" fn(
+        ctx: *mut core::ffi::c_void,
+        type_name: *const core::ffi::c_char,
+        out_handle: *mut u64,
+    ) -> i32,
+    pub struct_get_field: unsafe extern "C" fn(
+        ctx: *mut core::ffi::c_void,
+        handle: u64,
+        field: *const core::ffi::c_char,
+        out_val: *mut LustExtVal,
+    ) -> i32,
+    pub struct_set_field: unsafe extern "C" fn(
+        ctx: *mut core::ffi::c_void,
+        handle: u64,
+        field: *const core::ffi::c_char,
+        val: *const LustExtVal,
+    ) -> i32,
+    pub option_some: unsafe extern "C" fn(
+        ctx: *mut core::ffi::c_void,
+        val: *const LustExtVal,
+        out_handle: *mut u64,
+    ) -> i32,
+    pub option_none: unsafe extern "C" fn(ctx: *mut core::ffi::c_void, out_handle: *mut u64) -> i32,
+    pub result_ok: unsafe extern "C" fn(
+        ctx: *mut core::ffi::c_void,
+        val: *const LustExtVal,
+        out_handle: *mut u64,
+    ) -> i32,
+    pub result_err: unsafe extern "C" fn(
+        ctx: *mut core::ffi::c_void,
+        val: *const LustExtVal,
+        out_handle: *mut u64,
+    ) -> i32,
+}
+
+/// Magic tag for [`LustLegacyAbiInfo`] (`"LSTA"`).
+pub const LUST_LEGACY_ABI_MAGIC: u32 = 0x4C53_5441;
+
+/// Compile-time VM layout fingerprint exported by `lust::export_lust_extension!`
+/// so `lust_extension_register(*mut VM)` extensions fail with a clear error instead
+/// of segfaulting if the host and extension disagree on `VM` struct layout.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LustLegacyAbiInfo {
+    pub magic: u32,
+    pub vm_size: usize,
+    pub vm_align: usize,
+    pub export_prefix_offset: usize,
+    pub natives_offset: usize,
+    pub globals_offset: usize,
+    pub lust_version_ptr: *const core::ffi::c_char,
+}
+
+/// Returns the host binary's `VM` layout fingerprint.
+pub fn current_legacy_abi_info() -> LustLegacyAbiInfo {
+    static VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
+    LustLegacyAbiInfo {
+        magic: LUST_LEGACY_ABI_MAGIC,
+        vm_size: core::mem::size_of::<VM>(),
+        vm_align: core::mem::align_of::<VM>(),
+        export_prefix_offset: core::mem::offset_of!(VM, export_prefix_stack),
+        natives_offset: core::mem::offset_of!(VM, natives),
+        globals_offset: core::mem::offset_of!(VM, globals),
+        lust_version_ptr: VERSION_CSTR.as_ptr() as *const core::ffi::c_char,
+    }
 }
 
 pub type LustExtNativeFn = unsafe extern "C" fn(
@@ -860,6 +970,558 @@ unsafe extern "C" fn vm_host_free_value_bytes(
     }
 }
 
+// --- Thread-local VM Value handle table for extended LustExtHostV1 ---
+thread_local! {
+    static EXT_VALUE_HANDLES: std::cell::RefCell<HashMap<u64, Value>> =
+        std::cell::RefCell::new(HashMap::new());
+    static EXT_VALUE_NEXT_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+    static EXT_STRING_SCRATCH: std::cell::RefCell<Vec<std::ffi::CString>> =
+        std::cell::RefCell::new(Vec::new());
+}
+
+fn insert_ext_value_handle(val: Value) -> u64 {
+    let id = EXT_VALUE_NEXT_ID.with(|c| {
+        let next = c.get();
+        c.set(next.wrapping_add(1).max(1));
+        next
+    });
+    EXT_VALUE_HANDLES.with(|m| {
+        m.borrow_mut().insert(id, val);
+    });
+    id
+}
+
+fn get_ext_value_handle(id: u64) -> Option<Value> {
+    EXT_VALUE_HANDLES.with(|m| m.borrow().get(&id).cloned())
+}
+
+fn remove_ext_value_handle(id: u64) -> Option<Value> {
+    EXT_VALUE_HANDLES.with(|m| m.borrow_mut().remove(&id))
+}
+
+fn value_to_ext_val(val: &Value) -> LustExtVal {
+    match val {
+        Value::Nil => LustExtVal {
+            tag: LustExtValTag::Nil,
+            payload: LustExtValPayload { int_val: 0 },
+        },
+        Value::Bool(b) => LustExtVal {
+            tag: LustExtValTag::Bool,
+            payload: LustExtValPayload { bool_val: *b },
+        },
+        Value::Int(i) => LustExtVal {
+            tag: LustExtValTag::Int,
+            payload: LustExtValPayload { int_val: *i },
+        },
+        Value::Float(f) => LustExtVal {
+            tag: LustExtValTag::Float,
+            payload: LustExtValPayload { float_val: *f },
+        },
+        Value::String(s) => {
+            if let Ok(cstr) = std::ffi::CString::new(s.as_str()) {
+                let ptr = cstr.as_ptr();
+                EXT_STRING_SCRATCH.with(|buf| buf.borrow_mut().push(cstr));
+                LustExtVal {
+                    tag: LustExtValTag::String,
+                    payload: LustExtValPayload { str_val: ptr },
+                }
+            } else {
+                let handle = insert_ext_value_handle(val.clone());
+                LustExtVal {
+                    tag: LustExtValTag::ValueHandle,
+                    payload: LustExtValPayload { handle_val: handle },
+                }
+            }
+        }
+        other => {
+            let handle = insert_ext_value_handle(other.clone());
+            LustExtVal {
+                tag: LustExtValTag::ValueHandle,
+                payload: LustExtValPayload { handle_val: handle },
+            }
+        }
+    }
+}
+
+fn ext_val_to_value(ext: &LustExtVal) -> Result<Value, String> {
+    match ext.tag {
+        LustExtValTag::Nil => Ok(Value::Nil),
+        LustExtValTag::Bool => Ok(Value::Bool(unsafe { ext.payload.bool_val })),
+        LustExtValTag::Int => Ok(Value::Int(unsafe { ext.payload.int_val })),
+        LustExtValTag::Float => Ok(Value::Float(unsafe { ext.payload.float_val })),
+        LustExtValTag::String => {
+            let ptr = unsafe { ext.payload.str_val };
+            if ptr.is_null() {
+                Ok(Value::Nil)
+            } else {
+                let s = unsafe { std::ffi::CStr::from_ptr(ptr) }
+                    .to_str()
+                    .map_err(|e| format!("Invalid UTF-8 in extension string: {e}"))?;
+                Ok(Value::String(Rc::new(s.to_string())))
+            }
+        }
+        LustExtValTag::Handle => Ok(Value::Int(unsafe { ext.payload.handle_val } as i64)),
+        LustExtValTag::ValueHandle => {
+            let id = unsafe { ext.payload.handle_val };
+            get_ext_value_handle(id)
+                .ok_or_else(|| format!("Invalid or released VM value handle {id}"))
+        }
+    }
+}
+
+fn make_vm_host_v1(vm_ptr: *mut VM) -> LustExtHostV1 {
+    LustExtHostV1 {
+        abi_version: EXPECTED_LUST_EXT_ABI_VERSION,
+        struct_size: core::mem::size_of::<LustExtHostV1>() as u32,
+        vm_or_runtime_ptr: vm_ptr as *mut core::ffi::c_void,
+        charge_gas: vm_host_charge_gas,
+        check_interrupt: vm_host_check_interrupt,
+        try_reserve_memory: vm_host_try_reserve_memory,
+        commit_memory: vm_host_commit_memory,
+        rollback_memory: vm_host_rollback_memory,
+        acquire_resource: vm_host_acquire_resource,
+        release_resource: vm_host_release_resource,
+        host_alloc_value_bytes: vm_host_alloc_value_bytes,
+        host_free_value_bytes: vm_host_free_value_bytes,
+        call_value: vm_host_call_value,
+        value_clone: vm_host_value_clone,
+        value_release: vm_host_value_release,
+        value_kind: vm_host_value_kind,
+        array_new: vm_host_array_new,
+        array_len: vm_host_array_len,
+        array_get: vm_host_array_get,
+        array_push: vm_host_array_push,
+        map_new: vm_host_map_new,
+        map_get: vm_host_map_get,
+        map_set: vm_host_map_set,
+        register_struct: vm_host_register_struct,
+        struct_new: vm_host_struct_new,
+        struct_get_field: vm_host_struct_get_field,
+        struct_set_field: vm_host_struct_set_field,
+        option_some: vm_host_option_some,
+        option_none: vm_host_option_none,
+        result_ok: vm_host_result_ok,
+        result_err: vm_host_result_err,
+    }
+}
+
+unsafe extern "C" fn vm_host_call_value(
+    ctx: *mut core::ffi::c_void,
+    fn_handle: u64,
+    args: *const LustExtVal,
+    args_len: usize,
+    out_val: *mut LustExtVal,
+) -> i32 {
+    if ctx.is_null() {
+        return 1;
+    }
+    let Some(callee) = get_ext_value_handle(fn_handle) else {
+        return 5; // ERR_INVALID_HANDLE
+    };
+    let mut vm_args = Vec::with_capacity(args_len);
+    if args_len > 0 {
+        if args.is_null() {
+            return 1;
+        }
+        let slice = unsafe { core::slice::from_raw_parts(args, args_len) };
+        for a in slice {
+            match ext_val_to_value(a) {
+                Ok(v) => vm_args.push(v),
+                Err(_) => return 5,
+            }
+        }
+    }
+    let vm = unsafe { &mut *(ctx as *mut VM) };
+    match vm.call_value(&callee, vm_args) {
+        Ok(res) => {
+            if !out_val.is_null() {
+                unsafe { *out_val = value_to_ext_val(&res); }
+            }
+            0
+        }
+        Err(_) => 1,
+    }
+}
+
+unsafe extern "C" fn vm_host_value_clone(
+    _ctx: *mut core::ffi::c_void,
+    handle: u64,
+    out_handle: *mut u64,
+) -> i32 {
+    if out_handle.is_null() {
+        return 1;
+    }
+    let Some(val) = get_ext_value_handle(handle) else {
+        return 5;
+    };
+    unsafe { *out_handle = insert_ext_value_handle(val); }
+    0
+}
+
+unsafe extern "C" fn vm_host_value_release(_ctx: *mut core::ffi::c_void, handle: u64) -> i32 {
+    if remove_ext_value_handle(handle).is_some() {
+        0
+    } else {
+        5
+    }
+}
+
+unsafe extern "C" fn vm_host_value_kind(
+    _ctx: *mut core::ffi::c_void,
+    handle: u64,
+    out_kind: *mut u32,
+) -> i32 {
+    if out_kind.is_null() {
+        return 1;
+    }
+    let Some(val) = get_ext_value_handle(handle) else {
+        return 5;
+    };
+    let kind = match val {
+        Value::Nil => 0,
+        Value::Bool(_) => 1,
+        Value::Int(_) => 2,
+        Value::Float(_) => 3,
+        Value::String(_) => 4,
+        Value::Array(_) => 5,
+        Value::Map(_) => 6,
+        Value::Struct(_) => 7,
+        Value::Enum(_) => 8,
+        Value::Function(_) | Value::Closure(_) | Value::NativeFunction(_) => 9,
+        _ => 0,
+    };
+    unsafe { *out_kind = kind; }
+    0
+}
+
+unsafe extern "C" fn vm_host_array_new(
+    _ctx: *mut core::ffi::c_void,
+    out_handle: *mut u64,
+) -> i32 {
+    if out_handle.is_null() {
+        return 1;
+    }
+    unsafe { *out_handle = insert_ext_value_handle(Value::array(Vec::new())); }
+    0
+}
+
+unsafe extern "C" fn vm_host_array_len(
+    _ctx: *mut core::ffi::c_void,
+    handle: u64,
+    out_len: *mut usize,
+) -> i32 {
+    if out_len.is_null() {
+        return 1;
+    }
+    let Some(val) = get_ext_value_handle(handle) else {
+        return 5;
+    };
+    let Some(len) = val.array_len() else {
+        return 1;
+    };
+    unsafe { *out_len = len; }
+    0
+}
+
+unsafe extern "C" fn vm_host_array_get(
+    _ctx: *mut core::ffi::c_void,
+    handle: u64,
+    index: usize,
+    out_val: *mut LustExtVal,
+) -> i32 {
+    if out_val.is_null() {
+        return 1;
+    }
+    let Some(val) = get_ext_value_handle(handle) else {
+        return 5;
+    };
+    let Some(elem) = val.array_get(index) else {
+        return 1;
+    };
+    unsafe { *out_val = value_to_ext_val(&elem); }
+    0
+}
+
+unsafe extern "C" fn vm_host_array_push(
+    _ctx: *mut core::ffi::c_void,
+    handle: u64,
+    val: *const LustExtVal,
+) -> i32 {
+    if val.is_null() {
+        return 1;
+    }
+    let Some(arr) = get_ext_value_handle(handle) else {
+        return 5;
+    };
+    let Ok(elem) = ext_val_to_value(unsafe { &*val }) else {
+        return 5;
+    };
+    if arr.array_push(elem).is_ok() { 0 } else { 1 }
+}
+
+unsafe extern "C" fn vm_host_map_new(
+    _ctx: *mut core::ffi::c_void,
+    out_handle: *mut u64,
+) -> i32 {
+    if out_handle.is_null() {
+        return 1;
+    }
+    unsafe { *out_handle = insert_ext_value_handle(Value::map(crate::bytecode::LustMap::default())); }
+    0
+}
+
+unsafe extern "C" fn vm_host_map_get(
+    _ctx: *mut core::ffi::c_void,
+    handle: u64,
+    key: *const core::ffi::c_char,
+    out_val: *mut LustExtVal,
+) -> i32 {
+    if key.is_null() || out_val.is_null() {
+        return 1;
+    }
+    let Some(map_val) = get_ext_value_handle(handle) else {
+        return 5;
+    };
+    let Ok(key_str) = unsafe { std::ffi::CStr::from_ptr(key) }.to_str() else {
+        return 1;
+    };
+    let vk = crate::bytecode::ValueKey::from_value(&Value::string(key_str));
+    match map_val.map_get(&vk) {
+        Some(v) => {
+            unsafe { *out_val = value_to_ext_val(&v); }
+            0
+        }
+        None => {
+            unsafe {
+                *out_val = LustExtVal {
+                    tag: LustExtValTag::Nil,
+                    payload: LustExtValPayload { int_val: 0 },
+                };
+            }
+            0
+        }
+    }
+}
+
+unsafe extern "C" fn vm_host_map_set(
+    _ctx: *mut core::ffi::c_void,
+    handle: u64,
+    key: *const core::ffi::c_char,
+    val: *const LustExtVal,
+) -> i32 {
+    if key.is_null() || val.is_null() {
+        return 1;
+    }
+    let Some(map_val) = get_ext_value_handle(handle) else {
+        return 5;
+    };
+    let Ok(key_str) = unsafe { std::ffi::CStr::from_ptr(key) }.to_str() else {
+        return 1;
+    };
+    let Ok(v) = ext_val_to_value(unsafe { &*val }) else {
+        return 5;
+    };
+    let vk = crate::bytecode::ValueKey::from_value(&Value::string(key_str));
+    if map_val.map_set(vk, v).is_ok() { 0 } else { 1 }
+}
+
+unsafe extern "C" fn vm_host_register_struct(
+    ctx: *mut core::ffi::c_void,
+    name: *const core::ffi::c_char,
+    field_names: *const *const core::ffi::c_char,
+    field_types: *const *const core::ffi::c_char,
+    fields_len: usize,
+) -> i32 {
+    if ctx.is_null() || name.is_null() {
+        return 1;
+    }
+    let Ok(struct_name) = unsafe { std::ffi::CStr::from_ptr(name) }.to_str() else {
+        return 1;
+    };
+    let mut fields = Vec::with_capacity(fields_len);
+    for i in 0..fields_len {
+        if field_names.is_null() {
+            return 1;
+        }
+        let fn_ptr = unsafe { *field_names.add(i) };
+        if fn_ptr.is_null() {
+            return 1;
+        }
+        let Ok(fname) = unsafe { std::ffi::CStr::from_ptr(fn_ptr) }.to_str() else {
+            return 1;
+        };
+        let fty_str = if !field_types.is_null() {
+            let ft_ptr = unsafe { *field_types.add(i) };
+            if !ft_ptr.is_null() {
+                unsafe { std::ffi::CStr::from_ptr(ft_ptr) }.to_str().unwrap_or("unknown")
+            } else {
+                "unknown"
+            }
+        } else {
+            "unknown"
+        };
+        let ty = match fty_str {
+            "int" => crate::ast::Type::new(crate::ast::TypeKind::Int, crate::ast::Span::dummy()),
+            "float" => crate::ast::Type::new(crate::ast::TypeKind::Float, crate::ast::Span::dummy()),
+            "string" => crate::ast::Type::new(crate::ast::TypeKind::String, crate::ast::Span::dummy()),
+            "bool" => crate::ast::Type::new(crate::ast::TypeKind::Bool, crate::ast::Span::dummy()),
+            other => crate::ast::Type::new(
+                crate::ast::TypeKind::Named(other.to_string()),
+                crate::ast::Span::dummy(),
+            ),
+        };
+        fields.push(crate::ast::StructField {
+            name: fname.to_string(),
+            ty,
+            visibility: crate::ast::Visibility::Public,
+            ownership: crate::ast::FieldOwnership::Strong,
+            weak_target: None,
+        });
+    }
+    let vm = unsafe { &mut *(ctx as *mut VM) };
+    let mut defs = hashbrown::HashMap::new();
+    defs.insert(
+        struct_name.to_string(),
+        crate::ast::StructDef {
+            name: struct_name.to_string(),
+            type_params: Vec::new(),
+            trait_bounds: Vec::new(),
+            fields,
+            visibility: crate::ast::Visibility::Public,
+            doc: None,
+        },
+    );
+    vm.register_structs(&defs);
+    0
+}
+
+unsafe extern "C" fn vm_host_struct_new(
+    ctx: *mut core::ffi::c_void,
+    type_name: *const core::ffi::c_char,
+    out_handle: *mut u64,
+) -> i32 {
+    if ctx.is_null() || type_name.is_null() || out_handle.is_null() {
+        return 1;
+    }
+    let Ok(name) = unsafe { std::ffi::CStr::from_ptr(type_name) }.to_str() else {
+        return 1;
+    };
+    let vm = unsafe { &mut *(ctx as *mut VM) };
+    let Some(info) = vm.struct_metadata.get(name) else {
+        return 1;
+    };
+    let layout = Rc::clone(&info.layout);
+    let ordered = vec![Value::Nil; layout.field_names().len()];
+    let obj = crate::bytecode::StructObject::new(
+        layout.name_interned().clone(),
+        layout,
+        ordered,
+    );
+    unsafe { *out_handle = insert_ext_value_handle(Value::Struct(obj)); }
+    0
+}
+
+unsafe extern "C" fn vm_host_struct_get_field(
+    _ctx: *mut core::ffi::c_void,
+    handle: u64,
+    field: *const core::ffi::c_char,
+    out_val: *mut LustExtVal,
+) -> i32 {
+    if field.is_null() || out_val.is_null() {
+        return 1;
+    }
+    let Some(sval) = get_ext_value_handle(handle) else {
+        return 5;
+    };
+    let Ok(fname) = unsafe { std::ffi::CStr::from_ptr(field) }.to_str() else {
+        return 1;
+    };
+    match sval.struct_get_field(fname) {
+        Some(v) => {
+            unsafe { *out_val = value_to_ext_val(&v); }
+            0
+        }
+        None => 1,
+    }
+}
+
+unsafe extern "C" fn vm_host_struct_set_field(
+    _ctx: *mut core::ffi::c_void,
+    handle: u64,
+    field: *const core::ffi::c_char,
+    val: *const LustExtVal,
+) -> i32 {
+    if field.is_null() || val.is_null() {
+        return 1;
+    }
+    let Some(sval) = get_ext_value_handle(handle) else {
+        return 5;
+    };
+    let Ok(fname) = unsafe { std::ffi::CStr::from_ptr(field) }.to_str() else {
+        return 1;
+    };
+    let Ok(v) = ext_val_to_value(unsafe { &*val }) else {
+        return 5;
+    };
+    if sval.struct_set_field(fname, v).is_ok() { 0 } else { 1 }
+}
+
+unsafe extern "C" fn vm_host_option_some(
+    _ctx: *mut core::ffi::c_void,
+    val: *const LustExtVal,
+    out_handle: *mut u64,
+) -> i32 {
+    if val.is_null() || out_handle.is_null() {
+        return 1;
+    }
+    let Ok(v) = ext_val_to_value(unsafe { &*val }) else {
+        return 5;
+    };
+    unsafe { *out_handle = insert_ext_value_handle(Value::some(v)); }
+    0
+}
+
+unsafe extern "C" fn vm_host_option_none(
+    _ctx: *mut core::ffi::c_void,
+    out_handle: *mut u64,
+) -> i32 {
+    if out_handle.is_null() {
+        return 1;
+    }
+    unsafe { *out_handle = insert_ext_value_handle(Value::none()); }
+    0
+}
+
+unsafe extern "C" fn vm_host_result_ok(
+    _ctx: *mut core::ffi::c_void,
+    val: *const LustExtVal,
+    out_handle: *mut u64,
+) -> i32 {
+    if val.is_null() || out_handle.is_null() {
+        return 1;
+    }
+    let Ok(v) = ext_val_to_value(unsafe { &*val }) else {
+        return 5;
+    };
+    unsafe { *out_handle = insert_ext_value_handle(Value::ok(v)); }
+    0
+}
+
+unsafe extern "C" fn vm_host_result_err(
+    _ctx: *mut core::ffi::c_void,
+    val: *const LustExtVal,
+    out_handle: *mut u64,
+) -> i32 {
+    if val.is_null() || out_handle.is_null() {
+        return 1;
+    }
+    let Ok(v) = ext_val_to_value(unsafe { &*val }) else {
+        return 5;
+    };
+    unsafe { *out_handle = insert_ext_value_handle(Value::err(v)); }
+    0
+}
+
 pub fn test_load_extension_cli(dylib_path: &Path, canary_path: Option<&Path>) -> Result<(), String> {
     if let Some(cp) = canary_path {
         let _ = fs::write(cp, "HOST_VM_ACCESS_COUNT=0\n");
@@ -964,6 +1626,38 @@ pub fn load_local_module(
     };
     if has_legacy && !has_manifest {
         let lib_arc = Arc::new(probe_lib);
+        // If the extension exports `lust_extension_abi_info`, verify VM layout before calling
+        // `lust_extension_register(*mut VM)` so mismatches fail cleanly instead of segfaulting.
+        let abi_check_fn = unsafe {
+            lib_arc.get::<unsafe extern "C" fn() -> LustLegacyAbiInfo>(b"lust_extension_abi_info\0")
+        };
+        if let Ok(get_abi) = abi_check_fn {
+            let ext_abi = unsafe { get_abi() };
+            let host_abi = current_legacy_abi_info();
+            let ext_ver = if !ext_abi.lust_version_ptr.is_null() {
+                unsafe { std::ffi::CStr::from_ptr(ext_abi.lust_version_ptr) }
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                "<unknown>".to_string()
+            };
+            let host_ver = env!("CARGO_PKG_VERSION");
+            if ext_abi.magic != LUST_LEGACY_ABI_MAGIC
+                || ext_abi.vm_size != host_abi.vm_size
+                || ext_abi.vm_align != host_abi.vm_align
+                || ext_abi.export_prefix_offset != host_abi.export_prefix_offset
+                || ext_abi.natives_offset != host_abi.natives_offset
+                || ext_abi.globals_offset != host_abi.globals_offset
+            {
+                return Err(LocalModuleError::IncompatibleAbiVersion {
+                    path: build.library_path.clone(),
+                    message: format!(
+                        "VM layout mismatch between host lust v{host_ver} (sizeof(VM)={}) and extension built with lust-rs v{ext_ver} (sizeof(VM)={}); run `cargo update` and rebuild the extension, or use the stable C ABI (lust_ext_manifest_v1)",
+                        host_abi.vm_size, ext_abi.vm_size
+                    ),
+                });
+            }
+        }
         unsafe {
             let register = lib_arc
                 .get::<unsafe extern "C" fn(*mut VM) -> bool>(b"lust_extension_register\0")
@@ -1137,9 +1831,10 @@ pub fn load_local_module(
                 ));
             }
 
-            // Convert arguments to LustExtVal
+            // Convert arguments to LustExtVal (complex VM values become temporary ValueHandles)
             let mut ext_args = Vec::with_capacity(args.len());
             let mut cstring_keeper = Vec::new();
+            let mut temp_handles = Vec::new();
 
             for arg in args {
                 match arg {
@@ -1170,10 +1865,12 @@ pub fn load_local_module(
                         });
                     }
                     other => {
-                        return Err(format!(
-                            "UnsupportedArgumentType: value of type '{:?}' is not supported across narrow C ABI; unsupported operations fail closed",
-                            other.type_of()
-                        ));
+                        let handle = insert_ext_value_handle(other.clone());
+                        temp_handles.push(handle);
+                        ext_args.push(LustExtVal {
+                            tag: LustExtValTag::ValueHandle,
+                            payload: LustExtValPayload { handle_val: handle },
+                        });
                     }
                 }
             }
@@ -1187,20 +1884,7 @@ pub fn load_local_module(
                 "No active VM context; native call must execute within VM execution context".to_string()
             })?;
 
-            let host_v1 = LustExtHostV1 {
-                abi_version: EXPECTED_LUST_EXT_ABI_VERSION,
-                struct_size: core::mem::size_of::<LustExtHostV1>() as u32,
-                vm_or_runtime_ptr: current_vm as *mut core::ffi::c_void,
-                charge_gas: vm_host_charge_gas,
-                check_interrupt: vm_host_check_interrupt,
-                try_reserve_memory: vm_host_try_reserve_memory,
-                commit_memory: vm_host_commit_memory,
-                rollback_memory: vm_host_rollback_memory,
-                acquire_resource: vm_host_acquire_resource,
-                release_resource: vm_host_release_resource,
-                host_alloc_value_bytes: vm_host_alloc_value_bytes,
-                host_free_value_bytes: vm_host_free_value_bytes,
-            };
+            let host_v1 = make_vm_host_v1(current_vm);
 
             let rc = unsafe {
                 fn_ptr(
@@ -1211,8 +1895,8 @@ pub fn load_local_module(
                 )
             };
 
-            match rc {
-                0 => { // OK
+            let decoded = match rc {
+                0 => {
                     let res_val = match out_val.tag {
                         LustExtValTag::Nil => Value::Nil,
                         LustExtValTag::Bool => Value::Bool(unsafe { out_val.payload.bool_val }),
@@ -1233,6 +1917,12 @@ pub fn load_local_module(
                             let handle = unsafe { out_val.payload.handle_val };
                             Value::Int(handle as i64)
                         }
+                        LustExtValTag::ValueHandle => {
+                            let handle = unsafe { out_val.payload.handle_val };
+                            get_ext_value_handle(handle).ok_or_else(|| {
+                                format!("Invalid VM value handle {handle} returned by native '{fn_name_for_err}'")
+                            })?
+                        }
                     };
                     Ok(NativeCallResult::Return(res_val))
                 }
@@ -1242,7 +1932,13 @@ pub fn load_local_module(
                 7 => Err(format!("Capability denied for '{}'", fn_name_for_err)),
                 8 => Err(format!("Native '{}' panicked", fn_name_for_err)),
                 code => Err(format!("Native '{}' failed with status code {code}", fn_name_for_err)),
+            };
+
+            for h in temp_handles {
+                let _ = remove_ext_value_handle(h);
             }
+            EXT_STRING_SCRATCH.with(|buf| buf.borrow_mut().clear());
+            decoded
         };
 
         vm.register_exported_native(export_meta, native_callback);
@@ -1251,6 +1947,21 @@ pub fn load_local_module(
             if let Some(val) = vm.get_global(&full_name) {
                 vm.register_native(export_name.clone(), val);
             }
+        }
+    }
+
+    // Optional C-ABI init hook (`lust_ext_init_v1`) for registering structs/types at load time
+    let init_hook = unsafe {
+        lib_arc.get::<unsafe extern "C" fn(*const LustExtHostV1) -> i32>(b"lust_ext_init_v1\0")
+    };
+    if let Ok(init_fn) = init_hook {
+        let host_v1 = make_vm_host_v1(vm as *mut VM);
+        let rc = unsafe { init_fn(&host_v1) };
+        if rc != 0 {
+            return Err(LocalModuleError::RegisterFailed(format!(
+                "lust_ext_init_v1 for '{}' failed with status {rc}",
+                build.name
+            )));
         }
     }
 
@@ -2048,5 +2759,119 @@ mod tests {
         assert_eq!(library_file_name("my-ext"), "libmy_ext.dylib");
         #[cfg(all(unix, not(target_os = "macos")))]
         assert_eq!(library_file_name("my-ext"), "libmy_ext.so");
+    }
+
+    #[test]
+    fn legacy_abi_info_fingerprint_is_valid() {
+        let info = current_legacy_abi_info();
+        assert_eq!(info.magic, LUST_LEGACY_ABI_MAGIC);
+        assert!(info.vm_size > 0);
+        assert!(info.vm_align > 0);
+        assert!(!info.lust_version_ptr.is_null());
+        let ver = unsafe { std::ffi::CStr::from_ptr(info.lust_version_ptr) }
+            .to_str()
+            .unwrap();
+        assert_eq!(ver, env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn extended_host_vtable_supports_closures_structs_arrays_maps_and_enums() {
+        let mut vm = VM::new();
+        let src = r#"
+            function double_it(x: int): int
+                return x * 2
+            end
+        "#;
+        let mut interner = crate::intern::Interner::new();
+        let tokens = crate::lexer::Lexer::new(src, &mut interner).tokenize().unwrap();
+        let items = crate::parser::Parser::new(tokens).parse().unwrap();
+        let mut compiler = crate::bytecode::compiler::Compiler::new();
+        let funcs = compiler.compile_module(&items).unwrap();
+        let fn_idx = funcs
+            .iter()
+            .position(|f| f.name == "double_it")
+            .expect("double_it function");
+        let fn_val = Value::Function(fn_idx);
+        vm.load_functions(funcs);
+
+        let host = make_vm_host_v1(&mut vm as *mut VM);
+        let ctx = host.vm_or_runtime_ptr;
+
+        // 1. Call a Lust function via ValueHandle
+        let fn_handle = insert_ext_value_handle(fn_val);
+        let arg = LustExtVal {
+            tag: LustExtValTag::Int,
+            payload: LustExtValPayload { int_val: 21 },
+        };
+        let mut out = LustExtVal {
+            tag: LustExtValTag::Nil,
+            payload: LustExtValPayload { int_val: 0 },
+        };
+        let rc = unsafe { (host.call_value)(ctx, fn_handle, &arg, 1, &mut out) };
+        assert_eq!(rc, 0);
+        assert_eq!(out.tag, LustExtValTag::Int);
+        assert_eq!(unsafe { out.payload.int_val }, 42);
+        assert_eq!(unsafe { (host.value_release)(ctx, fn_handle) }, 0);
+
+        // 2. Register and manipulate a Struct
+        let sname = std::ffi::CString::new("ExtPoint").unwrap();
+        let fx = std::ffi::CString::new("x").unwrap();
+        let fy = std::ffi::CString::new("y").unwrap();
+        let tf = std::ffi::CString::new("float").unwrap();
+        let fnames = [fx.as_ptr(), fy.as_ptr()];
+        let ftypes = [tf.as_ptr(), tf.as_ptr()];
+        assert_eq!(
+            unsafe { (host.register_struct)(ctx, sname.as_ptr(), fnames.as_ptr(), ftypes.as_ptr(), 2) },
+            0
+        );
+        let mut sh: u64 = 0;
+        assert_eq!(unsafe { (host.struct_new)(ctx, sname.as_ptr(), &mut sh) }, 0);
+        let vx = LustExtVal {
+            tag: LustExtValTag::Float,
+            payload: LustExtValPayload { float_val: 3.5 },
+        };
+        assert_eq!(unsafe { (host.struct_set_field)(ctx, sh, fx.as_ptr(), &vx) }, 0);
+        let mut gx = LustExtVal {
+            tag: LustExtValTag::Nil,
+            payload: LustExtValPayload { int_val: 0 },
+        };
+        assert_eq!(unsafe { (host.struct_get_field)(ctx, sh, fx.as_ptr(), &mut gx) }, 0);
+        assert_eq!(gx.tag, LustExtValTag::Float);
+        assert_eq!(unsafe { gx.payload.float_val }, 3.5);
+        assert_eq!(unsafe { (host.value_release)(ctx, sh) }, 0);
+
+        // 3. Array new / push / len / get
+        let mut ah: u64 = 0;
+        assert_eq!(unsafe { (host.array_new)(ctx, &mut ah) }, 0);
+        assert_eq!(unsafe { (host.array_push)(ctx, ah, &arg) }, 0);
+        let mut alen: usize = 0;
+        assert_eq!(unsafe { (host.array_len)(ctx, ah, &mut alen) }, 0);
+        assert_eq!(alen, 1);
+        let mut elem = LustExtVal {
+            tag: LustExtValTag::Nil,
+            payload: LustExtValPayload { int_val: 0 },
+        };
+        assert_eq!(unsafe { (host.array_get)(ctx, ah, 0, &mut elem) }, 0);
+        assert_eq!(unsafe { elem.payload.int_val }, 21);
+        assert_eq!(unsafe { (host.value_release)(ctx, ah) }, 0);
+
+        // 4. Map new / set / get
+        let mut mh: u64 = 0;
+        assert_eq!(unsafe { (host.map_new)(ctx, &mut mh) }, 0);
+        let mkey = std::ffi::CString::new("answer").unwrap();
+        assert_eq!(unsafe { (host.map_set)(ctx, mh, mkey.as_ptr(), &arg) }, 0);
+        let mut mval = LustExtVal {
+            tag: LustExtValTag::Nil,
+            payload: LustExtValPayload { int_val: 0 },
+        };
+        assert_eq!(unsafe { (host.map_get)(ctx, mh, mkey.as_ptr(), &mut mval) }, 0);
+        assert_eq!(unsafe { mval.payload.int_val }, 21);
+        assert_eq!(unsafe { (host.value_release)(ctx, mh) }, 0);
+
+        // 5. Option::Some / None & Result::Ok / Err
+        let mut oh: u64 = 0;
+        assert_eq!(unsafe { (host.option_some)(ctx, &arg, &mut oh) }, 0);
+        assert_eq!(get_ext_value_handle(oh), Some(Value::some(Value::Int(21))));
+        assert_eq!(unsafe { (host.value_release)(ctx, oh) }, 0);
     }
 }

@@ -107,9 +107,34 @@ pub use packages::{
     PackageManager, PackageManifest, PackageSpecifier, PackageSummary, PackageVersionInfo,
     PublishResponse, RegistryClient, RegistryError, ResolvedLuaDependency, ResolvedLustDependency,
     ResolvedRustDependency, SearchParameters, StubFile, build_local_module, build_package_archive,
-    clear_credentials, collect_stub_files, credentials_file, load_credentials, load_local_module,
-    resolve_dependencies, save_credentials, stub_files_from_exports, write_stub_files,
+    clear_credentials, collect_stub_files, credentials_file, current_legacy_abi_info,
+    load_credentials, load_local_module, resolve_dependencies, save_credentials,
+    stub_files_from_exports, write_stub_files, LUST_LEGACY_ABI_MAGIC, LustLegacyAbiInfo,
 };
+
+/// Export a Rust `lust_extension_register(*mut VM)` extension along with a
+/// compile-time `lust_extension_abi_info` layout fingerprint so VM layout
+/// mismatches fail cleanly instead of segfaulting.
+#[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
+#[macro_export]
+macro_rules! export_lust_extension {
+    ($register_fn:path) => {
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn lust_extension_abi_info() -> $crate::LustLegacyAbiInfo {
+            $crate::current_legacy_abi_info()
+        }
+
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn lust_extension_register(vm_ptr: *mut $crate::VM) -> bool {
+            if vm_ptr.is_null() {
+                return false;
+            }
+            let vm = unsafe { &mut *vm_ptr };
+            $register_fn(vm);
+            true
+        }
+    };
+}
 pub use parser::Parser;
 pub use typechecker::{FunctionSignature, TypeChecker, TypeCollection};
 pub use vm::{

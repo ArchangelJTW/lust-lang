@@ -1943,7 +1943,7 @@ pub fn tree_shake_items(items: &[Item], is_library: bool) -> Vec<Item> {
             }
             ItemKind::Function(f) => {
                 let clean = f.name.rsplit('.').next().unwrap_or(&f.name);
-                if is_library || clean == "main" {
+                if is_library || clean == "main" || f.name.starts_with("__init@") {
                     reachable.insert(f.name.clone());
                     reachable.insert(clean.to_string());
                 }
@@ -2153,6 +2153,17 @@ fn collect_stmt_reachability(stmt: &Stmt, reachable: &mut HashSet<String>) {
     }
 }
 
+fn flatten_dotted_expr(expr: &Expr) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Identifier(name) => Some(name.clone()),
+        ExprKind::FieldAccess { object, field } => {
+            let prefix = flatten_dotted_expr(object)?;
+            Some(format!("{prefix}.{field}"))
+        }
+        _ => None,
+    }
+}
+
 fn collect_expr_reachability(expr: &Expr, reachable: &mut HashSet<String>) {
     match &expr.kind {
         ExprKind::Identifier(name) => {
@@ -2177,8 +2188,12 @@ fn collect_expr_reachability(expr: &Expr, reachable: &mut HashSet<String>) {
         ExprKind::Unary { operand, .. } => {
             collect_expr_reachability(operand, reachable);
         }
-        ExprKind::FieldAccess { object, .. } => {
+        ExprKind::FieldAccess { object, field } => {
             collect_expr_reachability(object, reachable);
+            reachable.insert(field.clone());
+            if let Some(prefix) = flatten_dotted_expr(object) {
+                reachable.insert(format!("{prefix}.{field}"));
+            }
         }
         ExprKind::Index { object, index } => {
             collect_expr_reachability(object, reachable);

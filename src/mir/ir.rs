@@ -3757,12 +3757,19 @@ pub struct MirEnumDef {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct MirGlobal {
+    pub name: String,
+    pub ty: MirType,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct MirModule {
     pub name: String,
     pub functions: Vec<MirFunction>,
     pub struct_layouts: Vec<MirStructLayout>,
     pub struct_ops: Vec<MirStructOp>,
     pub enum_defs: Vec<MirEnumDef>,
+    pub globals: Vec<MirGlobal>,
 }
 
 impl MirModule {
@@ -3773,6 +3780,13 @@ impl MirModule {
             struct_layouts: Vec::new(),
             struct_ops: Vec::new(),
             enum_defs: Vec::new(),
+            globals: Vec::new(),
+        }
+    }
+
+    pub fn register_global(&mut self, global: MirGlobal) {
+        if !self.globals.iter().any(|g| g.name == global.name) {
+            self.globals.push(global);
         }
     }
 

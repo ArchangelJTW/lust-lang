@@ -110,6 +110,9 @@ pub struct AstLowering<'a> {
     native_queue_locals: HashSet<LocalId>,
     native_queue_methods: HashMap<String, (LocalId, NativeQueueMethod)>,
     string_byte_int_only_locals: HashSet<String>,
+    module_globals: HashMap<(String, String), (String, MirType)>,
+    current_module_prefix: Option<String>,
+    is_module_init: bool,
 }
 
 impl<'a> AstLowering<'a> {
@@ -160,7 +163,49 @@ impl<'a> AstLowering<'a> {
             native_queue_locals: HashSet::new(),
             native_queue_methods: HashMap::new(),
             string_byte_int_only_locals: HashSet::new(),
+            module_globals: HashMap::new(),
+            current_module_prefix: None,
+            is_module_init: false,
         }
+    }
+
+    fn lookup_module_global(&self, name: &str) -> Option<(String, MirType)> {
+        let prefix = self.current_module_prefix.as_deref()?;
+        self.module_globals
+            .get(&(prefix.to_string(), name.to_string()))
+            .cloned()
+    }
+
+    fn emit_global_get(&mut self, mangled: &str, ty: MirType, span: crate::ast::Span) -> Operand {
+        let temp = self.current_fn.add_local(None, ty, true, span);
+        self.known_typed_locals.insert(temp);
+        let succ_bb = self.current_fn.new_block();
+        self.emit_stmt(Statement::StorageLive(temp, span));
+        self.terminate_block(Terminator::Call {
+            callee: format!("__lust_global_get:{mangled}"),
+            args: Vec::new(),
+            destination: Place::Local(temp),
+            success: succ_bb,
+            error: None,
+            span,
+        });
+        self.current_block = succ_bb;
+        Operand::Move(Place::Local(temp))
+    }
+
+    fn emit_global_set(&mut self, mangled: &str, val: Operand, span: crate::ast::Span) {
+        let unit_tmp = self.current_fn.add_local(None, MirType::Unit, true, span);
+        let succ_bb = self.current_fn.new_block();
+        self.emit_stmt(Statement::StorageLive(unit_tmp, span));
+        self.terminate_block(Terminator::Call {
+            callee: format!("__lust_global_set:{mangled}"),
+            args: vec![val],
+            destination: Place::Local(unit_tmp),
+            success: succ_bb,
+            error: None,
+            span,
+        });
+        self.current_block = succ_bb;
     }
 
     fn mir_type_for_ast_with_enums(
@@ -504,12 +549,46 @@ impl<'a> AstLowering<'a> {
                 _ => {}
             }
         }
+        let mut module_globals: HashMap<(String, String), (String, MirType)> = HashMap::new();
+        for item in items {
+            if let ItemKind::Function(func_def) = &item.kind
+                && let Some(mod_prefix) = func_def.name.strip_prefix("__init@")
+            {
+                for stmt in &func_def.body {
+                    if let StmtKind::Local {
+                        bindings,
+                        initializer,
+                    } = &stmt.kind
+                    {
+                        for (idx, b) in bindings.iter().enumerate() {
+                            let ty = if let Some(ann) = &b.type_annotation {
+                                mir_type_from_ast(ann)
+                            } else if let Some(init_expr) =
+                                initializer.as_ref().and_then(|inits| inits.get(idx))
+                            {
+                                infer_global_init_type(init_expr, mod_prefix, &module_globals)
+                            } else {
+                                MirType::Int
+                            };
+                            let mangled = format!("{mod_prefix}.{}", b.name);
+                            module.register_global(crate::mir::ir::MirGlobal {
+                                name: mangled.clone(),
+                                ty: ty.clone(),
+                            });
+                            module_globals
+                                .insert((mod_prefix.to_string(), b.name.clone()), (mangled, ty));
+                        }
+                    }
+                }
+            }
+        }
+
         let mut lifted_functions = Vec::new();
         let mut lambda_counter = 0usize;
         for item in items {
             match &item.kind {
                 ItemKind::Function(func_def) => {
-                    let (mir_fn, ops) = Self::lower_function_inner(
+                    let (mir_fn, ops) = Self::lower_function_inner_with_globals(
                         func_def,
                         None,
                         &defs,
@@ -517,6 +596,7 @@ impl<'a> AstLowering<'a> {
                         Some(&mut lifted_functions),
                         Some(&mut lambda_counter),
                         lower_native_queue_intrinsics,
+                        &module_globals,
                     )?;
                     module.add_function(mir_fn);
                     for op in ops {
@@ -601,6 +681,30 @@ impl<'a> AstLowering<'a> {
         lambda_counter: Option<&mut usize>,
         lower_native_queue_intrinsics: bool,
     ) -> Result<(MirFunction, Vec<MirStructOp>), MirLowerError> {
+        let empty_globals = HashMap::new();
+        Self::lower_function_inner_with_globals(
+            func_def,
+            owner_struct,
+            struct_defs,
+            enum_defs_ast,
+            lifted_functions,
+            lambda_counter,
+            lower_native_queue_intrinsics,
+            &empty_globals,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_function_inner_with_globals(
+        func_def: &FunctionDef,
+        owner_struct: Option<&str>,
+        struct_defs: &[&StructDef],
+        enum_defs_ast: &[&EnumDef],
+        lifted_functions: Option<&mut Vec<MirFunction>>,
+        lambda_counter: Option<&mut usize>,
+        lower_native_queue_intrinsics: bool,
+        module_globals: &HashMap<(String, String), (String, MirType)>,
+    ) -> Result<(MirFunction, Vec<MirStructOp>), MirLowerError> {
         let mut enum_defs_map: HashMap<String, Vec<(String, Vec<MirType>)>> = HashMap::new();
         let mut scalar_enum_map: HashMap<String, (String, Vec<MirType>)> = HashMap::new();
         for (idx, edef) in enum_defs_ast.iter().enumerate() {
@@ -672,6 +776,13 @@ impl<'a> AstLowering<'a> {
             let mut lowering =
                 AstLowering::new_with_module_sink(&mut mir_fn, lifted_functions, lambda_counter);
             lowering.lower_native_queue_intrinsics = lower_native_queue_intrinsics;
+            lowering.module_globals = module_globals.clone();
+            if let Some(mod_prefix) = func_def.name.strip_prefix("__init@") {
+                lowering.current_module_prefix = Some(mod_prefix.to_string());
+                lowering.is_module_init = true;
+            } else if let Some((mod_prefix, _)) = func_def.name.rsplit_once('.') {
+                lowering.current_module_prefix = Some(mod_prefix.to_string());
+            }
             for def in struct_defs {
                 lowering.register_struct_def(def);
             }
@@ -1217,6 +1328,14 @@ impl<'a> AstLowering<'a> {
                         || init_queue_methods.get(idx).and_then(|x| *x).is_some()
                         || (ty == MirType::Int
                             && (!has_init || matches!(init_op, Operand::Constant(MirConstant::Int(_)))));
+                    if self.is_module_init
+                        && self.scopes.len() == 1
+                        && let Some((mangled, _)) = self.lookup_module_global(&b.name)
+                    {
+                        self.emit_global_set(&mangled, init_op, b.span);
+                        continue;
+                    }
+
                     let local_id = self.current_fn.add_local(
                         Some(b.name.clone()),
                         ty.clone(),
@@ -1311,6 +1430,14 @@ impl<'a> AstLowering<'a> {
                             continue;
                         }
                     }
+                    if let ExprKind::Identifier(name) = &target.kind
+                        && self.lookup_var(name).is_none()
+                        && let Some((mangled, g_ty)) = self.lookup_module_global(name)
+                    {
+                        let rval_op = self.lower_expr_with_expected(val, Some(&g_ty))?;
+                        self.emit_global_set(&mangled, rval_op, stmt.span);
+                        continue;
+                    }
                     let rval_op = self.lower_expr_with_expected(val, expected_ty.as_ref())?;
                     let place = self.lower_place(target)?
                         .ok_or_else(|| MirLowerError::UnsupportedLvalue(format!("{:?}", target.kind)))?;
@@ -1340,6 +1467,22 @@ impl<'a> AstLowering<'a> {
                     }
                 }
                 let mir_op = mir_binop_from_ast(*op)?;
+                if let ExprKind::Identifier(name) = &target.kind
+                    && self.lookup_var(name).is_none()
+                    && let Some((mangled, g_ty)) = self.lookup_module_global(name)
+                {
+                    let lhs_op = self.emit_global_get(&mangled, g_ty.clone(), stmt.span);
+                    let rhs_op = self.lower_expr(value)?;
+                    let tmp = self.current_fn.add_local(None, g_ty, true, stmt.span);
+                    self.emit_stmt(Statement::StorageLive(tmp, stmt.span));
+                    self.emit_stmt(Statement::Assign(
+                        Place::Local(tmp),
+                        Rvalue::BinaryOp(mir_op, lhs_op, rhs_op),
+                        stmt.span,
+                    ));
+                    self.emit_global_set(&mangled, Operand::Move(Place::Local(tmp)), stmt.span);
+                    return Ok(());
+                }
                 let place = self.lower_place(target)?
                     .ok_or_else(|| MirLowerError::UnsupportedLvalue(format!("{:?}", target.kind)))?;
                 if let Place::Local(mutated_loc) = &place {
@@ -2905,6 +3048,8 @@ impl<'a> AstLowering<'a> {
                     } else {
                         Ok(Operand::Constant(MirConstant::Int(0)))
                     }
+                } else if let Some((mangled, g_ty)) = self.lookup_module_global(name) {
+                    Ok(self.emit_global_get(&mangled, g_ty, expr.span))
                 } else {
                     Ok(Operand::Constant(MirConstant::Int(0)))
                 }
@@ -3006,6 +3151,17 @@ impl<'a> AstLowering<'a> {
                         }
                     }
                     _ if any_unknown => MirType::Unknown,
+                    MirBinaryOp::Add
+                    | MirBinaryOp::Sub
+                    | MirBinaryOp::Mul
+                    | MirBinaryOp::Div
+                    | MirBinaryOp::Mod
+                    | MirBinaryOp::Pow
+                        if matches!(self.operand_definite_mir_type(&lhs), MirType::Float)
+                            || matches!(self.operand_definite_mir_type(&rhs), MirType::Float) =>
+                    {
+                        MirType::Float
+                    }
                     _ => MirType::Int,
                 };
                 let temp = self.current_fn.add_local(None, res_ty.clone(), true, expr.span);
@@ -3848,17 +4004,7 @@ impl<'a> AstLowering<'a> {
                         return Ok(op);
                     }
                 }
-                let callee_name = match &callee.kind {
-                    ExprKind::Identifier(name) => name.clone(),
-                    ExprKind::FieldAccess { object, field } => {
-                        if let ExprKind::Identifier(obj_name) = &object.kind {
-                            format!("{obj_name}.{field}")
-                        } else {
-                            "unknown_callee".into()
-                        }
-                    }
-                    _ => "unknown_callee".into(),
-                };
+                let callee_name = flatten_dotted_callee(callee).unwrap_or_else(|| "unknown_callee".into());
                 match callee_name.as_str() {
                     "Some" | "Option.Some" => {
                         if let Some(arg) = args.first() {
@@ -3960,6 +4106,28 @@ impl<'a> AstLowering<'a> {
                     self.current_block = succ_bb;
                     return Ok(Operand::Move(Place::Local(temp)));
                 }
+                if matches!(callee_name.as_str(), "array.push" | "table.insert")
+                    && args.len() == 2
+                    && let ExprKind::Identifier(g_name) = &args[0].kind
+                    && self.lookup_var(g_name).is_none()
+                    && let Some((mangled, MirType::Array(elem_ty))) =
+                        self.lookup_module_global(g_name)
+                {
+                    let val_op = self.lower_expr_with_expected(&args[1], Some(&elem_ty))?;
+                    let unit_tmp = self.current_fn.add_local(None, MirType::Unit, true, expr.span);
+                    let succ_bb = self.current_fn.new_block();
+                    self.emit_stmt(Statement::StorageLive(unit_tmp, expr.span));
+                    self.terminate_block(Terminator::Call {
+                        callee: format!("__lust_global_push:{mangled}"),
+                        args: vec![val_op],
+                        destination: Place::Local(unit_tmp),
+                        success: succ_bb,
+                        error: None,
+                        span: expr.span,
+                    });
+                    self.current_block = succ_bb;
+                    return Ok(Operand::Move(Place::Local(unit_tmp)));
+                }
                 let mut lowered_args = Vec::with_capacity(args.len());
                 for a in args {
                     lowered_args.push(self.lower_expr(a)?);
@@ -4006,8 +4174,40 @@ impl<'a> AstLowering<'a> {
                 } else {
                     None
                 };
-                let (call_ret_ty, mark_known) = if callee_name == "tostring" {
+                let (call_ret_ty, mark_known) = if matches!(
+                    callee_name.as_str(),
+                    "tostring" | "array.concat" | "table.concat" | "string.format"
+                ) {
                     (MirType::String, true)
+                } else if matches!(
+                    callee_name.as_str(),
+                    "os.time"
+                        | "math.sin"
+                        | "math.cos"
+                        | "math.tan"
+                        | "math.asin"
+                        | "math.acos"
+                        | "math.atan"
+                        | "math.exp"
+                        | "math.ln"
+                        | "math.log"
+                        | "math.log10"
+                        | "math.log2"
+                        | "math.sqrt"
+                ) {
+                    (MirType::Float, true)
+                } else if matches!(
+                    callee_name.as_str(),
+                    "math.floor" | "math.ceil" | "math.round" | "floor" | "ceil" | "round"
+                ) {
+                    (MirType::Int, true)
+                } else if matches!(
+                    callee_name.as_str(),
+                    "array.is_empty" | "table.is_empty" | "string.is_empty"
+                ) {
+                    (MirType::Bool, true)
+                } else if matches!(callee_name.as_str(), "string.chars" | "string.lines") {
+                    (MirType::Array(Box::new(MirType::String)), true)
                 } else if callee_name == "string.byte" {
                     if let Some(MirType::Array(inner)) = expected_ty {
                         (MirType::Array(inner.clone()), true)
@@ -5885,5 +6085,63 @@ pub fn mir_binop_from_ast(op: BinaryOp) -> Result<MirBinaryOp, MirLowerError> {
         BinaryOp::Or => Ok(MirBinaryOp::Or),
         BinaryOp::Concat => Ok(MirBinaryOp::Concat),
         _ => Err(MirLowerError::UnsupportedBinaryOp(op)),
+    }
+}
+
+fn flatten_dotted_callee(expr: &Expr) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Identifier(name) => Some(name.clone()),
+        ExprKind::FieldAccess { object, field } => {
+            let prefix = flatten_dotted_callee(object)?;
+            Some(format!("{prefix}.{field}"))
+        }
+        _ => None,
+    }
+}
+
+fn infer_global_init_type(
+    expr: &Expr,
+    mod_prefix: &str,
+    prev_globals: &HashMap<(String, String), (String, MirType)>,
+) -> MirType {
+    match &expr.kind {
+        ExprKind::Literal(Literal::Integer(_)) => MirType::Int,
+        ExprKind::Literal(Literal::Float(_)) => MirType::Float,
+        ExprKind::Literal(Literal::Bool(_)) => MirType::Bool,
+        ExprKind::Literal(Literal::String(_)) => MirType::String,
+        ExprKind::Identifier(name) => prev_globals
+            .get(&(mod_prefix.to_string(), name.clone()))
+            .map(|(_, ty)| ty.clone())
+            .unwrap_or(MirType::Int),
+        ExprKind::Unary { operand, .. } => infer_global_init_type(operand, mod_prefix, prev_globals),
+        ExprKind::Paren(inner) => infer_global_init_type(inner, mod_prefix, prev_globals),
+        ExprKind::Binary { left, op, right } => match op {
+            BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Gt
+            | BinaryOp::Ge
+            | BinaryOp::And
+            | BinaryOp::Or => MirType::Bool,
+            BinaryOp::Concat => MirType::String,
+            _ => {
+                let lt = infer_global_init_type(left, mod_prefix, prev_globals);
+                let rt = infer_global_init_type(right, mod_prefix, prev_globals);
+                if matches!(lt, MirType::Float) || matches!(rt, MirType::Float) {
+                    MirType::Float
+                } else {
+                    lt
+                }
+            }
+        },
+        ExprKind::Array(elems) => {
+            let elem_ty = elems
+                .first()
+                .map(|e| infer_global_init_type(e, mod_prefix, prev_globals))
+                .unwrap_or(MirType::Unknown);
+            MirType::Array(Box::new(elem_ty))
+        }
+        _ => MirType::Int,
     }
 }

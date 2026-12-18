@@ -171,6 +171,7 @@ fn prepare_mir_module_for_rust_aot_with_extern_rets(
                 struct_layouts: opt_module.struct_layouts.clone(),
                 struct_ops: opt_module.struct_ops.clone(),
                 enum_defs: opt_module.enum_defs.clone(),
+                globals: opt_module.globals.clone(),
             };
             MirOptimizer::optimize_module(&mut sub_mod);
             for (sub_i, &orig_idx) in eligible_indices.iter().enumerate() {
@@ -2144,6 +2145,7 @@ pub fn emit_rust_from_mir_with_interop(
     emit_file_header(&mut out, opts, interop);
     emit_struct_definitions(&mut out, &ctx);
     emit_enum_definitions(&mut out, &ctx);
+    emit_module_globals(&mut out, &prepared, &ctx);
     emit_trait_and_service_definitions(&mut out, &ctx);
     emit_suite_v2_runtime_helpers(&mut out, &prepared, &ctx);
 
@@ -4792,17 +4794,22 @@ fn scan_function_local_requirements(
                                 req.can_fail = true;
                             }
                             "tostring" | "string.sub" | "string.upper" | "string.lower"
-                            | "string.trim" | "string.concat" => {
+                            | "string.trim" | "string.concat" | "string.format"
+                            | "array.concat" | "table.concat" => {
                                 req.allocates_string = true;
                                 if opts.max_memory_bytes.is_some() {
                                     req.needs_alloc = true;
                                     req.can_fail = true;
                                 }
                             }
-                            "string.byte" | "string.split" | "string.gsub" | "string.find" => {
+                            "string.byte" | "string.split" | "string.gsub" | "string.find"
+                            | "string.chars" | "string.lines" => {
                                 req.needs_alloc = true;
                                 req.allocates_string = true;
                                 req.can_fail = true;
+                            }
+                            c if c.starts_with("__lust_global_get:") => {
+                                req.needs_alloc = true;
                             }
                             "__mir_unknown_unwrap_int"
                             | "__mir_unknown_unwrap_float"
@@ -5392,6 +5399,145 @@ fn emit_schema_decoders(out: &mut String, meta: &StructMeta) {
     out.push_str("        Ok(__out)\n");
     out.push_str("    }\n");
     out.push_str("}\n\n");
+}
+
+fn global_rust_storage_type(ty: &MirType, ctx: &ModuleEmitContext<'_>) -> (String, String) {
+    match ty {
+        MirType::Unit => ("()".to_string(), "()".to_string()),
+        MirType::Bool => ("bool".to_string(), "false".to_string()),
+        MirType::Int => ("i64".to_string(), "0i64".to_string()),
+        MirType::Float => ("f64".to_string(), "0.0f64".to_string()),
+        MirType::String => (
+            "alloc::string::String".to_string(),
+            "alloc::string::String::new()".to_string(),
+        ),
+        MirType::Array(inner) => {
+            let (elem_ty, _) = global_rust_storage_type(inner, ctx);
+            (
+                format!("alloc::vec::Vec<{elem_ty}>"),
+                "alloc::vec::Vec::new()".to_string(),
+            )
+        }
+        other => (
+            ctx.rust_type(other, "'static"),
+            "Default::default()".to_string(),
+        ),
+    }
+}
+
+fn emit_module_globals(out: &mut String, module: &MirModule, ctx: &ModuleEmitContext<'_>) {
+    if !module.globals.is_empty() && !ctx.opts.no_std {
+        out.push_str("// Module-level globals\n");
+        out.push_str("std::thread_local! {\n");
+        for g in &module.globals {
+            let gident = format!("__LUST_GLOBAL_{}", sanitize_ident(&g.name));
+            let (rty, init) = global_rust_storage_type(&g.ty, ctx);
+            let _ = writeln!(
+                out,
+                "    static {gident}: core::cell::RefCell<{rty}> = core::cell::RefCell::new({init});"
+            );
+        }
+        out.push_str("}\n\n");
+    }
+
+    let uses_string_format = module.functions.iter().any(|f| {
+        f.blocks.iter().any(|b| {
+            matches!(
+                &b.terminator,
+                Some(Terminator::Call { callee, .. }) if callee == "string.format"
+            )
+        })
+    });
+    if uses_string_format {
+        out.push_str(
+            r#"#[allow(dead_code)]
+enum __LustFmtArg {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Str(alloc::string::String),
+}
+
+#[allow(dead_code)]
+fn __lust_aot_string_format(fmt: &str, args: &[__LustFmtArg]) -> alloc::string::String {
+    use core::fmt::Write as _;
+    let mut out = alloc::string::String::with_capacity(fmt.len() + 32);
+    let bytes = fmt.as_bytes();
+    let mut i = 0usize;
+    let mut arg_idx = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 1 < bytes.len() {
+            i += 1;
+            if bytes[i] == b'%' {
+                out.push('%');
+                i += 1;
+                continue;
+            }
+            let mut precision: Option<usize> = None;
+            while i < bytes.len() && matches!(bytes[i], b'-' | b'+' | b' ' | b'#' | b'0') {
+                i += 1;
+            }
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'.' {
+                i += 1;
+                let p_start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if let Ok(p) = core::str::from_utf8(&bytes[p_start..i]).unwrap_or("").parse::<usize>() {
+                    precision = Some(p);
+                }
+            }
+            if i < bytes.len() {
+                let spec = bytes[i] as char;
+                i += 1;
+                if let Some(arg) = args.get(arg_idx) {
+                    arg_idx += 1;
+                    match (spec, arg) {
+                        ('d' | 'i', __LustFmtArg::Int(v)) => { let _ = write!(out, "{v}"); }
+                        ('d' | 'i', __LustFmtArg::Float(v)) => { let _ = write!(out, "{}", *v as i64); }
+                        ('f' | 'F', __LustFmtArg::Float(v)) => {
+                            if let Some(p) = precision {
+                                let _ = write!(out, "{v:.p$}");
+                            } else {
+                                let _ = write!(out, "{v:.6}");
+                            }
+                        }
+                        ('f' | 'F', __LustFmtArg::Int(v)) => {
+                            let fv = *v as f64;
+                            if let Some(p) = precision {
+                                let _ = write!(out, "{fv:.p$}");
+                            } else {
+                                let _ = write!(out, "{fv:.6}");
+                            }
+                        }
+                        ('s', __LustFmtArg::Str(s)) => { out.push_str(s); }
+                        ('s', __LustFmtArg::Int(v)) => { let _ = write!(out, "{v}"); }
+                        ('s', __LustFmtArg::Float(v)) => { let _ = write!(out, "{v}"); }
+                        ('s', __LustFmtArg::Bool(b)) => { let _ = write!(out, "{b}"); }
+                        ('x', __LustFmtArg::Int(v)) => { let _ = write!(out, "{v:x}"); }
+                        ('X', __LustFmtArg::Int(v)) => { let _ = write!(out, "{v:X}"); }
+                        (_, __LustFmtArg::Str(s)) => { out.push_str(s); }
+                        (_, __LustFmtArg::Int(v)) => { let _ = write!(out, "{v}"); }
+                        (_, __LustFmtArg::Float(v)) => { let _ = write!(out, "{v}"); }
+                        (_, __LustFmtArg::Bool(b)) => { let _ = write!(out, "{b}"); }
+                    }
+                }
+            }
+        } else {
+            let ch = fmt[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+"#,
+        );
+    }
 }
 
 fn emit_enum_definitions(out: &mut String, ctx: &ModuleEmitContext<'_>) {
@@ -14740,6 +14886,167 @@ impl<'a, 'm> FnEmitter<'a, 'm> {
                 }
                 return Ok(());
             }
+            "array.is_empty" | "table.is_empty" | "string.is_empty" => {
+                if let Some(arg) = args.first()
+                    && !self.dest_is_omitted(destination)
+                {
+                    let ty = operand_mir_type(arg, self.func);
+                    let expr = if matches!(ty, MirType::Unknown) {
+                        format!("({}.len()? == 0)", self.emit_operand_value(arg))
+                    } else if let Some(loc) = operand_exact_local(arg)
+                        && self.local_storage(loc) == LocalStorage::RcRefCell
+                    {
+                        let var = self.local_var_name(loc);
+                        format!("lust_aot_rt::ref_borrow(&{var})?.is_empty()")
+                    } else {
+                        let r = self.emit_operand_ref(arg);
+                        format!("{r}.is_empty()")
+                    };
+                    self.emit_assign_place_val(destination, &expr, indent);
+                }
+                return Ok(());
+            }
+            "array.concat" | "table.concat" if !args.is_empty() => {
+                if !self.dest_is_omitted(destination) {
+                    let sep = if let Some(s_arg) = args.get(1) {
+                        self.emit_operand_str_ref(s_arg)
+                    } else {
+                        "\"\"".to_string()
+                    };
+                    let expr = if let Some(loc) = operand_exact_local(&args[0])
+                        && self.local_storage(loc) == LocalStorage::RcRefCell
+                    {
+                        let var = self.local_var_name(loc);
+                        format!("lust_aot_rt::ref_borrow(&{var})?.join({sep})")
+                    } else {
+                        let r = self.emit_operand_ref(&args[0]);
+                        format!("{r}.join({sep})")
+                    };
+                    self.emit_assign_place_val(destination, &expr, indent);
+                }
+                return Ok(());
+            }
+            "string.chars" if !args.is_empty() => {
+                if !self.dest_is_omitted(destination) {
+                    let s = self.emit_operand_str_ref(&args[0]);
+                    let expr = format!(
+                        "{{ let mut __v = alloc::vec::Vec::new_in(__alloc); for __c in ({s}).chars() {{ let mut __cs = alloc::string::String::new(); __cs.push(__c); __v.push(__cs); }} __v }}"
+                    );
+                    self.emit_assign_place_val(destination, &expr, indent);
+                }
+                return Ok(());
+            }
+            "string.lines" if !args.is_empty() => {
+                if !self.dest_is_omitted(destination) {
+                    let s = self.emit_operand_str_ref(&args[0]);
+                    let expr = format!(
+                        "{{ let mut __v = alloc::vec::Vec::new_in(__alloc); for __l in ({s}).split('\\n') {{ __v.push(alloc::string::String::from(__l)); }} __v }}"
+                    );
+                    self.emit_assign_place_val(destination, &expr, indent);
+                }
+                return Ok(());
+            }
+            "string.format" if !args.is_empty() => {
+                if !self.dest_is_omitted(destination) {
+                    let fmt_str = self.emit_operand_str_ref(&args[0]);
+                    let mut fmt_args = Vec::new();
+                    for a in &args[1..] {
+                        let aty = operand_mir_type(a, self.func);
+                        let aval = self.emit_operand_value(a);
+                        let wrapped = match aty {
+                            MirType::Int => format!("__LustFmtArg::Int({aval})"),
+                            MirType::Float => format!("__LustFmtArg::Float({aval})"),
+                            MirType::Bool => format!("__LustFmtArg::Bool({aval})"),
+                            MirType::String => format!("__LustFmtArg::Str(alloc::string::String::from({}))", self.emit_operand_str_ref(a)),
+                            _ => format!("__LustFmtArg::Str(alloc::format!(\"{{:?}}\", {aval}))"),
+                        };
+                        fmt_args.push(wrapped);
+                    }
+                    let expr = format!("__lust_aot_string_format({fmt_str}, &[{}])", fmt_args.join(", "));
+                    self.emit_assign_place_val(destination, &expr, indent);
+                }
+                return Ok(());
+            }
+            "os.time" => {
+                if !self.dest_is_omitted(destination) {
+                    let expr = if self.ctx.opts.no_std {
+                        "0.0_f64".to_string()
+                    } else {
+                        "std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0_f64)".to_string()
+                    };
+                    self.emit_assign_place_val(destination, &expr, indent);
+                }
+                return Ok(());
+            }
+            c if c.starts_with("__lust_global_get:") => {
+                if !self.dest_is_omitted(destination) {
+                    let gname = &c["__lust_global_get:".len()..];
+                    let gident = format!("__LUST_GLOBAL_{}", sanitize_ident(gname));
+                    let dst_ty = self.place_mir_type(destination);
+                    let expr = match dst_ty {
+                        MirType::Array(_) => format!(
+                            "{gident}.with(|__g| {{ let __src = __g.borrow(); let mut __dst = alloc::vec::Vec::with_capacity_in(__src.len(), __alloc); __dst.extend(__src.iter().cloned()); __dst }})"
+                        ),
+                        _ => format!("{gident}.with(|__g| __g.borrow().clone())"),
+                    };
+                    self.emit_assign_place_val(destination, &expr, indent);
+                }
+                return Ok(());
+            }
+            c if c.starts_with("__lust_global_set:") => {
+                if let Some(arg) = args.first() {
+                    let gname = &c["__lust_global_set:".len()..];
+                    let gident = format!("__LUST_GLOBAL_{}", sanitize_ident(gname));
+                    let gty = self
+                        .ctx
+                        .module
+                        .globals
+                        .iter()
+                        .find(|g| g.name == gname)
+                        .map(|g| g.ty.clone())
+                        .unwrap_or_else(|| operand_mir_type(arg, self.func));
+                    match gty {
+                        MirType::Array(_) => {
+                            let r = self.emit_operand_ref(arg);
+                            let _ = writeln!(
+                                self.out,
+                                "{pad}{gident}.with(|__g| {{ let mut __dst = __g.borrow_mut(); __dst.clear(); __dst.extend({r}.iter().cloned()); }});"
+                            );
+                        }
+                        _ => {
+                            let v = self.emit_operand_owned(arg, &gty);
+                            let _ = writeln!(
+                                self.out,
+                                "{pad}{gident}.with(|__g| *__g.borrow_mut() = {v});"
+                            );
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            c if c.starts_with("__lust_global_push:") => {
+                if let Some(arg) = args.first() {
+                    let gname = &c["__lust_global_push:".len()..];
+                    let gident = format!("__LUST_GLOBAL_{}", sanitize_ident(gname));
+                    let elem_ty = self
+                        .ctx
+                        .module
+                        .globals
+                        .iter()
+                        .find(|g| g.name == gname)
+                        .and_then(|g| match &g.ty {
+                            MirType::Array(inner) => Some((**inner).clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| operand_mir_type(arg, self.func));
+                    let v = self.emit_operand_owned(arg, &elem_ty);
+                    let _ = writeln!(
+                        self.out,
+                        "{pad}{gident}.with(|__g| __g.borrow_mut().push({v}));"
+                    );
+                }
+                return Ok(());
+            }
             "array.len" | "table.len" | "string.len" | "map.len" => {
                 if let Some(arg) = args.first()
                     && !self.dest_is_omitted(destination)
@@ -15834,13 +16141,22 @@ impl<'a, 'm> FnEmitter<'a, 'm> {
                 return Ok(());
             }
             "floor" | "math.floor" | "ceil" | "math.ceil" | "sqrt" | "math.sqrt" | "round"
-            | "math.round" => {
+            | "math.round" | "sin" | "math.sin" | "cos" | "math.cos" | "tan" | "math.tan"
+            | "asin" | "math.asin" | "acos" | "math.acos" | "atan" | "math.atan"
+            | "exp" | "math.exp" | "ln" | "math.ln" | "log" | "math.log"
+            | "log10" | "math.log10" | "log2" | "math.log2" => {
                 if let Some(arg) = args.first()
                     && !self.dest_is_omitted(destination)
                 {
                     let v = self.emit_operand_value(arg);
                     let m = callee.rsplit('.').next().unwrap_or(callee);
-                    let expr = format!("({v} as f64).{m}()");
+                    let rust_method = if m == "log" { "ln" } else { m };
+                    let dst_ty = self.place_mir_type(destination);
+                    let expr = if matches!(dst_ty, MirType::Int) {
+                        format!("(({v} as f64).{rust_method}() as i64)")
+                    } else {
+                        format!("({v} as f64).{rust_method}()")
+                    };
                     self.emit_assign_place_val(destination, &expr, indent);
                 }
                 return Ok(());

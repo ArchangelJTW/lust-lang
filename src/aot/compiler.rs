@@ -773,6 +773,7 @@ impl AotCompiler {
 pub fn prepare_items_for_mir(items: &[Item]) -> Vec<Item> {
     let mut prepared = Vec::new();
     let mut script_stmts = Vec::new();
+    let mut init_names = Vec::new();
     let mut has_main = false;
 
     for item in items {
@@ -780,6 +781,8 @@ pub fn prepare_items_for_mir(items: &[Item]) -> Vec<Item> {
             ItemKind::Function(f) => {
                 if f.name == "main" {
                     has_main = true;
+                } else if f.name.starts_with("__init@") {
+                    init_names.push(f.name.clone());
                 }
                 prepared.push(item.clone());
             }
@@ -792,8 +795,39 @@ pub fn prepare_items_for_mir(items: &[Item]) -> Vec<Item> {
         }
     }
 
-    if !has_main && !script_stmts.is_empty() {
-        let dummy_span = Span::dummy();
+    let dummy_span = Span::dummy();
+    let init_calls: Vec<crate::ast::Stmt> = init_names
+        .into_iter()
+        .map(|name| crate::ast::Stmt {
+            kind: crate::ast::StmtKind::Expr(crate::ast::Expr {
+                kind: crate::ast::ExprKind::Call {
+                    callee: Box::new(crate::ast::Expr {
+                        kind: crate::ast::ExprKind::Identifier(name),
+                        span: dummy_span,
+                    }),
+                    type_args: None,
+                    args: Vec::new(),
+                },
+                span: dummy_span,
+            }),
+            span: dummy_span,
+        })
+        .collect();
+
+    if has_main && !init_calls.is_empty() {
+        for item in &mut prepared {
+            if let ItemKind::Function(f) = &mut item.kind
+                && f.name == "main"
+            {
+                let mut new_body = init_calls.clone();
+                new_body.extend(f.body.drain(..));
+                f.body = new_body;
+                break;
+            }
+        }
+    } else if !has_main && (!script_stmts.is_empty() || !init_calls.is_empty()) {
+        let mut body = init_calls;
+        body.extend(script_stmts);
         let main_fn = FunctionDef {
             name: "main".into(),
             type_params: Vec::new(),
@@ -803,7 +837,7 @@ pub fn prepare_items_for_mir(items: &[Item]) -> Vec<Item> {
                 kind: TypeKind::Int,
                 span: dummy_span,
             }),
-            body: script_stmts,
+            body,
             is_method: false,
             visibility: crate::ast::Visibility::Public,
             doc: None,

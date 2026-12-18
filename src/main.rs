@@ -2136,10 +2136,7 @@ fn build_command(args: &[String]) {
         }
     };
 
-    let mut all_items = Vec::new();
-    for module in &program.modules {
-        all_items.extend(module.items.clone());
-    }
+    let all_items = lust::modules::resolve_imports_for_aot(&program);
 
     let is_library = emit_rust_crate
         || matches!(

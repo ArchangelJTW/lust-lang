@@ -1895,6 +1895,436 @@ impl ModuleLoader {
     }
 }
 
+/// Flattens all modules in `program` into a single item list for AOT compilation,
+/// rewriting cross-module aliases (`use foo as bar` -> `bar.fn()` becomes `foo.fn()`)
+/// and imported bare function names (`use foo.bar` / `use foo.*` -> `bar()` becomes `foo.bar()`)
+/// while respecting local variable shadowing.
+pub fn resolve_imports_for_aot(program: &Program) -> Vec<Item> {
+    let mut all_items = Vec::new();
+    for module in &program.modules {
+        let mut rewriter = AotImportRewriter {
+            imports: &module.imports,
+            scopes: Vec::new(),
+        };
+        for item in &module.items {
+            all_items.push(rewriter.rewrite_item(item));
+        }
+    }
+    all_items
+}
+
+struct AotImportRewriter<'a> {
+    imports: &'a ModuleImports,
+    scopes: Vec<HashSet<String>>,
+}
+
+impl<'a> AotImportRewriter<'a> {
+    fn push_scope(&mut self) {
+        self.scopes.push(HashSet::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    fn bind(&mut self, name: &str) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name.to_string());
+        }
+    }
+
+    fn is_shadowed(&self, name: &str) -> bool {
+        self.scopes.iter().any(|s| s.contains(name))
+    }
+
+    fn rewrite_item(&mut self, item: &Item) -> Item {
+        use crate::ast::ItemKind;
+        let kind = match &item.kind {
+            ItemKind::Function(f) => {
+                let mut f = f.clone();
+                self.push_scope();
+                for p in &f.params {
+                    self.bind(&p.name);
+                }
+                f.body = self.rewrite_stmts(&f.body);
+                self.pop_scope();
+                ItemKind::Function(f)
+            }
+            ItemKind::Impl(imp) => {
+                let mut imp = imp.clone();
+                for m in &mut imp.methods {
+                    self.push_scope();
+                    self.bind("self");
+                    for p in &m.params {
+                        self.bind(&p.name);
+                    }
+                    m.body = self.rewrite_stmts(&m.body);
+                    self.pop_scope();
+                }
+                ItemKind::Impl(imp)
+            }
+            ItemKind::Script(stmts) => {
+                self.push_scope();
+                let rewritten = self.rewrite_stmts(stmts);
+                self.pop_scope();
+                ItemKind::Script(rewritten)
+            }
+            ItemKind::Module { name, items } => ItemKind::Module {
+                name: name.clone(),
+                items: items.iter().map(|i| self.rewrite_item(i)).collect(),
+            },
+            other => other.clone(),
+        };
+        Item {
+            kind,
+            span: item.span,
+        }
+    }
+
+    fn rewrite_stmts(&mut self, stmts: &[crate::ast::Stmt]) -> Vec<crate::ast::Stmt> {
+        stmts.iter().map(|s| self.rewrite_stmt(s)).collect()
+    }
+
+    fn rewrite_stmt(&mut self, stmt: &crate::ast::Stmt) -> crate::ast::Stmt {
+        use crate::ast::{Stmt, StmtKind};
+        let kind = match &stmt.kind {
+            StmtKind::Local {
+                bindings,
+                initializer,
+            } => {
+                let initializer = initializer
+                    .as_ref()
+                    .map(|inits| inits.iter().map(|e| self.rewrite_expr(e)).collect());
+                for b in bindings {
+                    self.bind(&b.name);
+                }
+                StmtKind::Local {
+                    bindings: bindings.clone(),
+                    initializer,
+                }
+            }
+            StmtKind::Assign { targets, values } => StmtKind::Assign {
+                targets: targets.iter().map(|e| self.rewrite_expr(e)).collect(),
+                values: values.iter().map(|e| self.rewrite_expr(e)).collect(),
+            },
+            StmtKind::CompoundAssign { target, op, value } => StmtKind::CompoundAssign {
+                target: self.rewrite_expr(target),
+                op: *op,
+                value: self.rewrite_expr(value),
+            },
+            StmtKind::Expr(e) => StmtKind::Expr(self.rewrite_expr(e)),
+            StmtKind::If {
+                condition,
+                then_block,
+                elseif_branches,
+                else_block,
+            } => {
+                let condition = self.rewrite_expr(condition);
+                self.push_scope();
+                let then_block = self.rewrite_stmts(then_block);
+                self.pop_scope();
+                let elseif_branches = elseif_branches
+                    .iter()
+                    .map(|(cond, body)| {
+                        let cond = self.rewrite_expr(cond);
+                        self.push_scope();
+                        let body = self.rewrite_stmts(body);
+                        self.pop_scope();
+                        (cond, body)
+                    })
+                    .collect();
+                let else_block = else_block.as_ref().map(|body| {
+                    self.push_scope();
+                    let body = self.rewrite_stmts(body);
+                    self.pop_scope();
+                    body
+                });
+                StmtKind::If {
+                    condition,
+                    then_block,
+                    elseif_branches,
+                    else_block,
+                }
+            }
+            StmtKind::While { condition, body } => {
+                let condition = self.rewrite_expr(condition);
+                self.push_scope();
+                let body = self.rewrite_stmts(body);
+                self.pop_scope();
+                StmtKind::While { condition, body }
+            }
+            StmtKind::ForNumeric {
+                variable,
+                start,
+                end,
+                step,
+                body,
+            } => {
+                let start = self.rewrite_expr(start);
+                let end = self.rewrite_expr(end);
+                let step = step.as_ref().map(|s| self.rewrite_expr(s));
+                self.push_scope();
+                self.bind(variable);
+                let body = self.rewrite_stmts(body);
+                self.pop_scope();
+                StmtKind::ForNumeric {
+                    variable: variable.clone(),
+                    start,
+                    end,
+                    step,
+                    body,
+                }
+            }
+            StmtKind::ForIn {
+                variables,
+                iterator,
+                body,
+            } => {
+                let iterator = self.rewrite_expr(iterator);
+                self.push_scope();
+                for v in variables {
+                    self.bind(v);
+                }
+                let body = self.rewrite_stmts(body);
+                self.pop_scope();
+                StmtKind::ForIn {
+                    variables: variables.clone(),
+                    iterator,
+                    body,
+                }
+            }
+            StmtKind::Return(vals) => {
+                StmtKind::Return(vals.iter().map(|e| self.rewrite_expr(e)).collect())
+            }
+            StmtKind::Break => StmtKind::Break,
+            StmtKind::Continue => StmtKind::Continue,
+            StmtKind::Block(stmts) => {
+                self.push_scope();
+                let stmts = self.rewrite_stmts(stmts);
+                self.pop_scope();
+                StmtKind::Block(stmts)
+            }
+            StmtKind::Defer(inner) => StmtKind::Defer(alloc::boxed::Box::new(self.rewrite_stmt(inner))),
+            StmtKind::ErrDefer(inner) => {
+                StmtKind::ErrDefer(alloc::boxed::Box::new(self.rewrite_stmt(inner)))
+            }
+            StmtKind::Scoped(stmts) => {
+                self.push_scope();
+                let stmts = self.rewrite_stmts(stmts);
+                self.pop_scope();
+                StmtKind::Scoped(stmts)
+            }
+        };
+        Stmt {
+            kind,
+            span: stmt.span,
+        }
+    }
+
+    fn rewrite_callee(&mut self, callee: &crate::ast::Expr) -> crate::ast::Expr {
+        use crate::ast::{Expr, ExprKind};
+        match &callee.kind {
+            ExprKind::Identifier(name) if !self.is_shadowed(name) => {
+                if let Some(fq) = self.imports.function_aliases.get(name) {
+                    return Expr {
+                        kind: ExprKind::Identifier(fq.clone()),
+                        span: callee.span,
+                    };
+                }
+                callee.clone()
+            }
+            ExprKind::FieldAccess { object, field } => {
+                if let ExprKind::Identifier(alias) = &object.kind
+                    && !self.is_shadowed(alias)
+                    && let Some(target_mod) = self.imports.module_aliases.get(alias)
+                {
+                    return Expr {
+                        kind: ExprKind::Identifier(alloc::format!("{target_mod}.{field}")),
+                        span: callee.span,
+                    };
+                }
+                self.rewrite_expr(callee)
+            }
+            _ => self.rewrite_expr(callee),
+        }
+    }
+
+    fn rewrite_expr(&mut self, expr: &crate::ast::Expr) -> crate::ast::Expr {
+        use alloc::boxed::Box;
+        use crate::ast::{Expr, ExprKind, StructLiteralField};
+        let kind = match &expr.kind {
+            ExprKind::Literal(l) => ExprKind::Literal(l.clone()),
+            ExprKind::Identifier(name) => ExprKind::Identifier(name.clone()),
+            ExprKind::Binary { left, op, right } => ExprKind::Binary {
+                left: Box::new(self.rewrite_expr(left)),
+                op: *op,
+                right: Box::new(self.rewrite_expr(right)),
+            },
+            ExprKind::Unary { op, operand } => ExprKind::Unary {
+                op: *op,
+                operand: Box::new(self.rewrite_expr(operand)),
+            },
+            ExprKind::Call {
+                callee,
+                type_args,
+                args,
+            } => ExprKind::Call {
+                callee: Box::new(self.rewrite_callee(callee)),
+                type_args: type_args.clone(),
+                args: args.iter().map(|a| self.rewrite_expr(a)).collect(),
+            },
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                type_args,
+                args,
+            } => ExprKind::MethodCall {
+                receiver: Box::new(self.rewrite_expr(receiver)),
+                method: method.clone(),
+                type_args: type_args.clone(),
+                args: args.iter().map(|a| self.rewrite_expr(a)).collect(),
+            },
+            ExprKind::FieldAccess { object, field } => {
+                if let ExprKind::Identifier(alias) = &object.kind
+                    && !self.is_shadowed(alias)
+                    && let Some(target_mod) = self.imports.module_aliases.get(alias)
+                {
+                    ExprKind::FieldAccess {
+                        object: Box::new(Expr {
+                            kind: ExprKind::Identifier(target_mod.clone()),
+                            span: object.span,
+                        }),
+                        field: field.clone(),
+                    }
+                } else {
+                    ExprKind::FieldAccess {
+                        object: Box::new(self.rewrite_expr(object)),
+                        field: field.clone(),
+                    }
+                }
+            }
+            ExprKind::Index { object, index } => ExprKind::Index {
+                object: Box::new(self.rewrite_expr(object)),
+                index: Box::new(self.rewrite_expr(index)),
+            },
+            ExprKind::Array(elems) => {
+                ExprKind::Array(elems.iter().map(|e| self.rewrite_expr(e)).collect())
+            }
+            ExprKind::Map(entries) => ExprKind::Map(
+                entries
+                    .iter()
+                    .map(|(k, v)| (self.rewrite_expr(k), self.rewrite_expr(v)))
+                    .collect(),
+            ),
+            ExprKind::Tuple(elems) => {
+                ExprKind::Tuple(elems.iter().map(|e| self.rewrite_expr(e)).collect())
+            }
+            ExprKind::StructLiteral { name, fields } => ExprKind::StructLiteral {
+                name: name.clone(),
+                fields: fields
+                    .iter()
+                    .map(|f| StructLiteralField {
+                        name: f.name.clone(),
+                        value: self.rewrite_expr(&f.value),
+                        span: f.span,
+                    })
+                    .collect(),
+            },
+            ExprKind::EnumConstructor {
+                enum_name,
+                variant,
+                args,
+            } => ExprKind::EnumConstructor {
+                enum_name: enum_name.clone(),
+                variant: variant.clone(),
+                args: args.iter().map(|a| self.rewrite_expr(a)).collect(),
+            },
+            ExprKind::Lambda {
+                params,
+                return_type,
+                body,
+            } => {
+                self.push_scope();
+                for (pname, _) in params {
+                    self.bind(pname);
+                }
+                let body = Box::new(self.rewrite_expr(body));
+                self.pop_scope();
+                ExprKind::Lambda {
+                    params: params.clone(),
+                    return_type: return_type.clone(),
+                    body,
+                }
+            }
+            ExprKind::Paren(inner) => ExprKind::Paren(Box::new(self.rewrite_expr(inner))),
+            ExprKind::Cast {
+                expr: inner,
+                target_type,
+            } => ExprKind::Cast {
+                expr: Box::new(self.rewrite_expr(inner)),
+                target_type: target_type.clone(),
+            },
+            ExprKind::TypeCheck {
+                expr: inner,
+                check_type,
+            } => ExprKind::TypeCheck {
+                expr: Box::new(self.rewrite_expr(inner)),
+                check_type: check_type.clone(),
+            },
+            ExprKind::IsPattern {
+                expr: inner,
+                pattern,
+            } => ExprKind::IsPattern {
+                expr: Box::new(self.rewrite_expr(inner)),
+                pattern: pattern.clone(),
+            },
+            ExprKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => ExprKind::If {
+                condition: Box::new(self.rewrite_expr(condition)),
+                then_branch: Box::new(self.rewrite_expr(then_branch)),
+                else_branch: else_branch
+                    .as_ref()
+                    .map(|eb| Box::new(self.rewrite_expr(eb))),
+            },
+            ExprKind::Block(stmts) => {
+                self.push_scope();
+                let stmts = self.rewrite_stmts(stmts);
+                self.pop_scope();
+                ExprKind::Block(stmts)
+            }
+            ExprKind::EffectBlock(stmts) => {
+                self.push_scope();
+                let stmts = self.rewrite_stmts(stmts);
+                self.pop_scope();
+                ExprKind::EffectBlock(stmts)
+            }
+            ExprKind::Return(vals) => {
+                ExprKind::Return(vals.iter().map(|e| self.rewrite_expr(e)).collect())
+            }
+            ExprKind::Range {
+                start,
+                end,
+                inclusive,
+            } => ExprKind::Range {
+                start: Box::new(self.rewrite_expr(start)),
+                end: Box::new(self.rewrite_expr(end)),
+                inclusive: *inclusive,
+            },
+            ExprKind::RegexLiteral { pattern, span } => ExprKind::RegexLiteral {
+                pattern: pattern.clone(),
+                span: *span,
+            },
+        };
+        Expr {
+            kind,
+            span: expr.span,
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 mod tests {
@@ -2191,6 +2621,57 @@ import config from "./overflow.json"
         assert!(res.is_err(), "non-finite number must be a compile error");
 
         let _ = fs::remove_file(config_path);
+        let _ = fs::remove_file(entry_path);
+        let _ = fs::remove_dir(dir);
+    }
+
+    #[test]
+    fn test_resolve_imports_for_aot_rewrites_aliases() {
+        let dir = unique_temp_dir("lust_aot_alias_test");
+        fs::create_dir_all(&dir).unwrap();
+        let helper_path = dir.join("helper.lust");
+        let entry_path = dir.join("main.lust");
+
+        fs::write(
+            &helper_path,
+            "pub function add(a: int, b: int): int\n    return a + b\nend\n",
+        )
+        .unwrap();
+        fs::write(
+            &entry_path,
+            "use helper as h\nprintln(h.add(1, 2))\n",
+        )
+        .unwrap();
+
+        let mut loader = ModuleLoader::new(dir.clone());
+        let program = loader
+            .load_program_from_entry(entry_path.to_str().unwrap())
+            .expect("program should load");
+        let items = resolve_imports_for_aot(&program);
+
+        // Verify the call inside the entry script was rewritten from `h.add` to `helper.add`
+        let mut saw_rewritten_call = false;
+        for item in &items {
+            if let ItemKind::Script(stmts) = &item.kind {
+                for stmt in stmts {
+                    if let crate::ast::StmtKind::Expr(expr) = &stmt.kind
+                        && let crate::ast::ExprKind::Call { args, .. } = &expr.kind
+                        && let Some(arg) = args.first()
+                        && let crate::ast::ExprKind::Call { callee, .. } = &arg.kind
+                        && let crate::ast::ExprKind::Identifier(name) = &callee.kind
+                        && name == "helper.add"
+                    {
+                        saw_rewritten_call = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_rewritten_call,
+            "expected `h.add` to be rewritten to `helper.add` for AOT"
+        );
+
+        let _ = fs::remove_file(helper_path);
         let _ = fs::remove_file(entry_path);
         let _ = fs::remove_dir(dir);
     }

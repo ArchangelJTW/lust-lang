@@ -21,7 +21,7 @@ use std::rc::Rc;
 use tempfile::tempdir;
 
 use lust::bytecode::Value;
-use lust::codegen_zig::aot::{
+use lust::aot::{
     AotCompileOptions, AotCompiler, AotTargetKind, RustCompileOptions, RustEmitterOptions,
     emit_rust_from_mir, ensure_cached_aot_rt_rlib,
 };

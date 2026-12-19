@@ -162,6 +162,9 @@ impl TypeChecker {
                     if let Some(builtin) = crate::builtins::find_builtin_function(target) {
                         let _ = self.env.register_function(alias.clone(), builtin.to_signature(Self::dummy_span()));
                         registered_fn_aliases.push(alias.clone());
+                    } else if let Some(sig) = self.env.lookup_function(target).cloned() {
+                        let _ = self.env.register_function(alias.clone(), sig);
+                        registered_fn_aliases.push(alias.clone());
                     }
                 }
                 for (alias, _real_mod) in &imports.module_aliases {
@@ -445,6 +448,37 @@ impl TypeChecker {
 
     pub fn set_imports_by_module(&mut self, map: HashMap<String, ModuleImports>) {
         self.imports_by_module = map;
+    }
+
+    /// Register an external binary extension function (e.g. `my_ext.add`) with its
+    /// manifest-declared parameter and return types so both qualified (`my_ext.add(...)`)
+    /// and imported (`use my_ext.add; add(...)`) calls typecheck cleanly.
+    pub fn register_binary_extension_function(
+        &mut self,
+        qualified_name: String,
+        param_types: &[String],
+        return_type: &str,
+    ) {
+        let parse_ty = |s: &str| -> Type {
+            let kind = match s.trim().to_ascii_lowercase().as_str() {
+                "int" | "i64" => TypeKind::Int,
+                "float" | "f64" => TypeKind::Float,
+                "bool" => TypeKind::Bool,
+                "string" | "str" => TypeKind::String,
+                "unit" | "void" | "()" | "nil" => TypeKind::Unit,
+                _ => TypeKind::Unknown,
+            };
+            Type::new(kind, Self::dummy_span())
+        };
+        let sig = FunctionSignature {
+            params: param_types.iter().map(|p| parse_ty(p)).collect(),
+            return_type: parse_ty(return_type),
+            is_method: false,
+            type_params: Vec::new(),
+            trait_bounds: Vec::new(),
+            effects: None,
+        };
+        let _ = self.env.register_function(qualified_name, sig);
     }
 
     pub fn take_type_info(&mut self) -> TypeCollection {

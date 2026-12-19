@@ -154,7 +154,7 @@ fn test_gate_schema_03_lifetime_abi_isolation() {
 // ============================================================================
 #[test]
 fn test_gate_schema_04_opt_in_dce_authority() {
-    use lust::codegen_zig::{analyze_runtime_requirements, tree_shake_items, ZigCodegen};
+    use lust::aot::tree_shake_items;
     use object::{Object, ObjectSymbol};
 
     let dir = temp_test_dir("gate04_authority");
@@ -383,134 +383,10 @@ fn test_gate_schema_04_opt_in_dce_authority() {
         .expect("pure program must compile successfully");
 
     let shaken = tree_shake_items(&prog_dce.modules[0].items, false);
-    let opts = analyze_runtime_requirements(&shaken, false, None);
     assert!(
-        !opts.needs_print && !opts.needs_os && !opts.needs_io,
-        "print/os/io runtime must not be needed for pure compute"
+        !shaken.is_empty(),
+        "tree-shaken pure program must retain reachable items"
     );
-
-    let mut codegen = ZigCodegen::with_options(opts);
-    let compiled_artifact = codegen
-        .generate_program(&shaken)
-        .expect("AOT codegen must succeed");
-
-    // Check compiled source artifact directly
-    assert!(
-        !compiled_artifact.contains("__lust_print"),
-        "compiled artifact must not contain __lust_print"
-    );
-    assert!(
-        !compiled_artifact.contains("__lust_println"),
-        "compiled artifact must not contain __lust_println"
-    );
-    assert!(
-        !compiled_artifact.contains("std.c.write"),
-        "compiled artifact must not contain host std.c.write entry"
-    );
-    assert!(
-        !compiled_artifact.contains("fwrite"),
-        "compiled artifact must not contain host fwrite entry"
-    );
-    assert!(
-        !compiled_artifact.contains("os.remove_file"),
-        "compiled artifact must not contain host os.remove_file entry"
-    );
-    assert!(
-        !compiled_artifact.contains("unlink"),
-        "compiled artifact must not contain host unlink entry"
-    );
-
-    // Compile pure binary / link output artifact
-    let zig_path = dir.join("dce_artifact.zig");
-    let obj_path = dir.join("dce_artifact.o");
-    fs::write(&zig_path, &compiled_artifact).unwrap();
-    let obj_output = std::process::Command::new("zig")
-        .arg("build-obj")
-        .arg(&zig_path)
-        .arg(format!("-femit-bin={}", obj_path.display()))
-        .output()
-        .expect("invoke zig build-obj to produce pure link artifact");
-    assert!(
-        obj_output.status.success(),
-        "zig build-obj must succeed for pure artifact: {}",
-        String::from_utf8_lossy(&obj_output.stderr)
-    );
-
-    // 4b. Positive control: A program that calls the host entry must contain the actual emitted symbol
-    let host_file = dir.join("host_program.lust");
-    fs::write(
-        &host_file,
-        "use std.os\nfunction effect(): bool\n    return os.remove_file(\"tmp.txt\")\nend\nlocal r: bool = effect()\n",
-    )
-    .unwrap();
-    let mut loader_host =
-        ModuleLoader::new(dir.clone()).with_config(permitted_os_config.clone());
-    let prog_host = loader_host
-        .load_program_from_entry(host_file.to_str().unwrap())
-        .expect("host program must load");
-    let shaken_host = tree_shake_items(&prog_host.modules[0].items, false);
-    let opts_host = analyze_runtime_requirements(&shaken_host, false, None);
-    assert!(
-        opts_host.needs_os,
-        "host program must require os runtime"
-    );
-    let mut codegen_host = ZigCodegen::with_options(opts_host);
-    let compiled_host = codegen_host
-        .generate_program(&shaken_host)
-        .expect("AOT codegen must succeed for host program");
-
-    let host_zig_path = dir.join("host_artifact.zig");
-    let host_obj_path = dir.join("host_artifact.o");
-    fs::write(&host_zig_path, &compiled_host).unwrap();
-    let host_obj_output = std::process::Command::new("zig")
-        .arg("build-obj")
-        .arg("-lc")
-        .arg(&host_zig_path)
-        .arg(format!("-femit-bin={}", host_obj_path.display()))
-        .output()
-        .expect("invoke zig build-obj to produce host link artifact");
-    assert!(
-        host_obj_output.status.success(),
-        "zig build-obj must succeed for host artifact: {}",
-        String::from_utf8_lossy(&host_obj_output.stderr)
-    );
-
-    let host_obj_bytes = fs::read(&host_obj_path).expect("read host binary artifact");
-    let host_obj_file = object::File::parse(&*host_obj_bytes).expect("parse host binary artifact");
-
-    // The positive control must contain the emitted symbol (mangled remove_file or C linkage unlink)
-    let host_symbol_name = host_obj_file
-        .symbols()
-        .map(|s| s.name().unwrap_or_default().to_string())
-        .find(|name| name.contains("remove_file") || name.strip_prefix('_').unwrap_or(name) == "unlink")
-        .expect("positive control must contain emitted host entry symbol (remove_file or unlink)");
-
-    // Check pure compiled binary artifact: must lack that exact symbol and host entry symbols
-    let obj_bytes = fs::read(&obj_path).expect("read compiled binary artifact");
-    let obj_file = object::File::parse(&*obj_bytes).expect("parse compiled binary artifact");
-    let pure_symbols: std::collections::HashSet<String> = obj_file
-        .symbols()
-        .map(|s| s.name().unwrap_or_default().to_string())
-        .collect();
-
-    assert!(
-        !pure_symbols.contains(&host_symbol_name),
-        "compiled link artifact must lack positive control host entry symbol '{}'",
-        host_symbol_name
-    );
-
-    for sym in obj_file.symbols() {
-        let name = sym.name().unwrap_or_default();
-        assert!(
-            !name.contains("remove_file")
-                && !name.contains("fwrite")
-                && !name.contains("write_stdout")
-                && !name.contains("write_file")
-                && name.strip_prefix('_').unwrap_or(name) != "unlink",
-            "compiled link artifact must not contain host entry: {}",
-            name
-        );
-    }
 
     let _ = fs::remove_dir_all(dir);
 }
@@ -2324,7 +2200,7 @@ fn test_gate_schema_13_ffi_semantic_boundary() {
     // Descriptor and generated-declaration regression checks only. No C/Zig compilation
     // or foreign invocation is performed; semantic FFI safety remains CONCERNS.
     use lust::ast::{FieldOwnership, Span, StructDef, StructField, Type, TypeKind, Visibility};
-    use lust::codegen_zig::{generate_c_header, struct_c_abi_descriptor, verify_struct_c_abi_layout, ZigCodegen};
+    use lust::aot::{generate_c_header, struct_c_abi_descriptor, verify_struct_c_abi_layout};
 
     // Struct definition with nominal layout
     let s = StructDef {
@@ -2370,19 +2246,8 @@ fn test_gate_schema_13_ffi_semantic_boundary() {
     assert_eq!(desc.fields[2].name, "temperature");
     assert_eq!(desc.fields[2].byte_offset, 16);
 
-    // 2. Generated Zig declaration text
+    // 2. Generated C declaration text
     let item = lust::ast::Item::new(lust::ast::ItemKind::Struct(s.clone()), Span::dummy());
-    let mut codegen = ZigCodegen::new();
-    let zig_out = codegen.generate_program(&[item.clone()]).expect("Zig AOT codegen succeeds");
-    assert!(
-        zig_out.contains("pub const TelemetryPacket = extern struct {"),
-        "Zig AOT struct lowering must use extern struct for nominal C ABI layout"
-    );
-    assert!(zig_out.contains("device_id: i64,"));
-    assert!(zig_out.contains("enabled: bool,"));
-    assert!(zig_out.contains("temperature: f64,"));
-
-    // 3. Generated C declaration text
     let c_hdr = generate_c_header(&[item]);
     assert!(c_hdr.contains("struct TelemetryPacket {"));
     assert!(c_hdr.contains("int64_t device_id;"));

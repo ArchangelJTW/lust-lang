@@ -20,8 +20,8 @@ use std::process::Command;
 use tempfile::tempdir;
 
 use lust::bindgen::RustAotBuilder;
-use lust::codegen_zig::aot::compiler::{RustLinkOptions, RustLinkedCrate};
-use lust::codegen_zig::aot::{
+use lust::aot::compiler::{RustLinkOptions, RustLinkedCrate};
+use lust::aot::{
     AotCompiler, AotLinkOptions, GasMetering, RustCompileOptions, ensure_cached_aot_rt_rlib,
 };
 

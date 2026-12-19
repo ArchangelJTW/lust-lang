@@ -324,7 +324,7 @@ impl GeneratedRustAot {
 /// ```ignore
 /// fn main() -> Result<(), Box<dyn std::error::Error>> {
 ///     lust::bindgen::RustAotBuilder::new("scripts/router.lust")
-///         .gas_metering(lust::codegen_zig::aot::GasMetering::LoopChunked)
+///         .gas_metering(lust::aot::GasMetering::LoopChunked)
 ///         .emit_to_out_dir("router_aot.rs")?;
 ///     Ok(())
 /// }
@@ -339,7 +339,7 @@ impl GeneratedRustAot {
 #[derive(Clone, Debug)]
 pub struct RustAotBuilder {
     entry_file: PathBuf,
-    gas_metering: crate::codegen_zig::aot::GasMetering,
+    gas_metering: crate::aot::GasMetering,
     gas_limit: Option<u64>,
     max_memory_bytes: Option<usize>,
     pure_core: bool,
@@ -353,7 +353,7 @@ impl RustAotBuilder {
     pub fn new(entry_file: impl Into<PathBuf>) -> Self {
         Self {
             entry_file: entry_file.into(),
-            gas_metering: crate::codegen_zig::aot::GasMetering::None,
+            gas_metering: crate::aot::GasMetering::None,
             gas_limit: None,
             max_memory_bytes: None,
             pure_core: false,
@@ -364,7 +364,7 @@ impl RustAotBuilder {
     }
 
     /// Configure gas metering mode (`None`, `LoopChunked`, or `Exact`).
-    pub fn gas_metering(mut self, mode: crate::codegen_zig::aot::GasMetering) -> Self {
+    pub fn gas_metering(mut self, mode: crate::aot::GasMetering) -> Self {
         self.gas_metering = mode;
         self
     }
@@ -372,8 +372,8 @@ impl RustAotBuilder {
     /// Configure default gas limit for generated standalone entrypoints.
     pub fn gas_limit(mut self, limit: u64) -> Self {
         self.gas_limit = Some(limit);
-        if self.gas_metering == crate::codegen_zig::aot::GasMetering::None {
-            self.gas_metering = crate::codegen_zig::aot::GasMetering::Exact;
+        if self.gas_metering == crate::aot::GasMetering::None {
+            self.gas_metering = crate::aot::GasMetering::Exact;
         }
         self
     }
@@ -448,13 +448,13 @@ impl RustAotBuilder {
         }
 
         let mir_module =
-            crate::codegen_zig::aot::compiler::prepare_and_lower_items_for_rust_aot(&all_items)?;
+            crate::aot::compiler::prepare_and_lower_items_for_rust_aot(&all_items)?;
 
-        let compile_opts = crate::codegen_zig::aot::RustCompileOptions {
-            aot: crate::codegen_zig::aot::AotCompileOptions {
-                target_kind: crate::codegen_zig::aot::AotTargetKind::StaticLibrary,
+        let compile_opts = crate::aot::RustCompileOptions {
+            aot: crate::aot::AotCompileOptions {
+                target_kind: crate::aot::AotTargetKind::StaticLibrary,
                 max_memory_bytes: self.max_memory_bytes,
-                ..crate::codegen_zig::aot::AotCompileOptions::default()
+                ..crate::aot::AotCompileOptions::default()
             },
             gas_metering: self.gas_metering,
             gas_limit: self.gas_limit,
@@ -463,7 +463,7 @@ impl RustAotBuilder {
             cache_dir: None,
         };
 
-        let source = crate::codegen_zig::aot::AotCompiler::emit_rust_include_module_from_items(
+        let source = crate::aot::AotCompiler::emit_rust_include_module_from_items(
             &mir_module,
             &all_items,
             &compile_opts,

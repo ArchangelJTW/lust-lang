@@ -23,8 +23,8 @@ use std::path::PathBuf;
 use std::process::Command;
 use tempfile::tempdir;
 
-use lust::codegen_zig::aot::compiler::RustLinkOptions;
-use lust::codegen_zig::aot::{
+use lust::aot::compiler::RustLinkOptions;
+use lust::aot::{
     AotCompileOptions, AotCompiler, AotTargetKind, CRANELIFT_OBJECT_BACKEND_STATUS,
     CRANELIFT_OBJECT_BLOCKED_REASON, RustAotBuildOutcome, RustCompileOptions,
     check_target_core_installed, compile_mir_to_object_file, is_embedded_mcu_target,

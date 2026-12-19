@@ -12,7 +12,7 @@ use std::process::Command;
 use std::time::Instant;
 use tempfile::tempdir;
 
-use lust::codegen_zig::aot::{
+use lust::aot::{
     AotCompileOptions, AotCompiler, AotTargetKind, RustCompileOptions, ensure_cached_aot_rt_rlib,
 };
 

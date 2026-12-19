@@ -6,10 +6,10 @@ use std::path::PathBuf;
 
 use hashbrown::HashSet;
 use lust::ast::Span;
-use lust::codegen_zig::aot::cfg_structurer::{
+use lust::aot::cfg_structurer::{
     StructuredNode, analyze_cfg, structure_mir_function,
 };
-use lust::codegen_zig::aot::prepare_items_for_mir;
+use lust::aot::prepare_items_for_mir;
 use lust::intern::Interner;
 use lust::lexer::Lexer;
 use lust::mir::ir::*;

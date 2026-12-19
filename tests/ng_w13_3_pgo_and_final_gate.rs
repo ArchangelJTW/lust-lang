@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::tempdir;
 
-use lust::codegen_zig::aot::{
+use lust::aot::{
     AotCompiler, RustCompileOptions, check_target_core_installed, is_nostd_target,
 };
 

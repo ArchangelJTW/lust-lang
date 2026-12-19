@@ -23,8 +23,8 @@ use std::time::{Duration, Instant};
 use tempfile::tempdir;
 
 use lust::bytecode::Compiler;
-use lust::codegen_zig::aot::rust_emitter::{GasMetering, RustInteropOptions};
-use lust::codegen_zig::aot::{
+use lust::aot::rust_emitter::{GasMetering, RustInteropOptions};
+use lust::aot::{
     AotCompileOptions, AotCompiler, AotTargetKind, RustCompileOptions, prepare_items_for_mir,
 };
 use lust::config::LustConfig;
@@ -195,6 +195,7 @@ fn test_w18_dst_t3_live_arm_qemu_execution_and_replay_parity() {
         &opts,
         &RustInteropOptions {
             linked_crates: Vec::new(),
+            binary_extensions: Vec::new(),
             emit_as_include_module: false,
             export_public_api: true,
         },

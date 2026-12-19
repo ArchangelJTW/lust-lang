@@ -12,7 +12,7 @@ use std::path::Path;
 use std::process::Command;
 use tempfile::tempdir;
 
-use lust::codegen_zig::aot::{
+use lust::aot::{
     AotCompiler, RustCompileOptions, ensure_cached_aot_rt_rlib,
 };
 

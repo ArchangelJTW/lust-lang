@@ -120,6 +120,8 @@ pub struct RustLinkOptions {
     pub aot_links: AotLinkOptions,
     /// External Rust crates linked directly as `.rlib` without `LustExtVal` C-ABI marshaling.
     pub linked_crates: Vec<RustLinkedCrate>,
+    /// Binary Rust extensions (`.so`/`.dylib`/`.dll` exporting `lust_ext_manifest_v1`) loaded via C-ABI at runtime.
+    pub binary_extensions: Vec<crate::aot::rust_emitter::RustBinaryExtension>,
     /// Enable `-C lto=thin` in `rustc` (automatically enabled whenever `linked_crates` is non-empty).
     pub lto_thin: bool,
     /// Optional `-C profile-generate=<dir>` output directory (`AOT-PGO-CLI`).
@@ -484,6 +486,7 @@ impl AotCompiler {
         emitter_opts.is_library = true;
         let interop = RustInteropOptions {
             linked_crates: linked_crates.to_vec(),
+            binary_extensions: Vec::new(),
             emit_as_include_module: true,
             export_public_api: true,
         };
@@ -510,6 +513,7 @@ impl AotCompiler {
         emitter_opts.is_library = true;
         let interop = RustInteropOptions {
             linked_crates: crate_deps.iter().map(|d| d.crate_name.clone()).collect(),
+            binary_extensions: Vec::new(),
             emit_as_include_module: false,
             export_public_api: true,
         };
@@ -614,6 +618,7 @@ impl AotCompiler {
                     .iter()
                     .map(|c| c.crate_name.clone())
                     .collect(),
+                binary_extensions: links.binary_extensions.clone(),
                 emit_as_include_module: false,
                 export_public_api: true,
             };
@@ -648,6 +653,7 @@ impl AotCompiler {
                 .iter()
                 .map(|c| c.crate_name.clone())
                 .collect(),
+            binary_extensions: links.binary_extensions.clone(),
             emit_as_include_module: false,
             export_public_api: effective_opts.aot.target_kind != AotTargetKind::Executable
                 || is_wasm_unknown,
@@ -715,7 +721,7 @@ impl AotCompiler {
     pub fn compile_zig_fallback(
         zig_path: &Path,
         output_bin: &Path,
-        opts: &crate::codegen_zig::CompileOptions,
+        opts: &crate::aot::CompileOptions,
         link_libc: bool,
     ) -> Result<PathBuf> {
         Self::compile_zig_fallback_with_links(
@@ -731,15 +737,15 @@ impl AotCompiler {
     pub fn compile_zig_fallback_with_links(
         zig_path: &Path,
         output_bin: &Path,
-        opts: &crate::codegen_zig::CompileOptions,
+        opts: &crate::aot::CompileOptions,
         _link_libc: bool,
         links: &AotLinkOptions,
     ) -> Result<PathBuf> {
         let aot_opts = AotCompileOptions {
             target_kind: match opts.target_kind {
-                crate::codegen_zig::BuildTargetKind::Executable => AotTargetKind::Executable,
-                crate::codegen_zig::BuildTargetKind::SharedLibrary => AotTargetKind::SharedLibrary,
-                crate::codegen_zig::BuildTargetKind::StaticLibrary => AotTargetKind::StaticLibrary,
+                crate::aot::BuildTargetKind::Executable => AotTargetKind::Executable,
+                crate::aot::BuildTargetKind::SharedLibrary => AotTargetKind::SharedLibrary,
+                crate::aot::BuildTargetKind::StaticLibrary => AotTargetKind::StaticLibrary,
             },
             release_mode: opts.release_mode.clone(),
             strip: opts.strip,
@@ -779,7 +785,7 @@ pub fn prepare_items_for_mir(items: &[Item]) -> Vec<Item> {
     for item in items {
         match &item.kind {
             ItemKind::Function(f) => {
-                if f.name == "main" {
+                if f.name == "main" || f.name.ends_with(".main") {
                     has_main = true;
                 } else if f.name.starts_with("__init@") {
                     init_names.push(f.name.clone());
@@ -817,7 +823,7 @@ pub fn prepare_items_for_mir(items: &[Item]) -> Vec<Item> {
     if has_main && !init_calls.is_empty() {
         for item in &mut prepared {
             if let ItemKind::Function(f) = &mut item.kind
-                && f.name == "main"
+                && (f.name == "main" || f.name.ends_with(".main"))
             {
                 let mut new_body = init_calls.clone();
                 new_body.extend(f.body.drain(..));

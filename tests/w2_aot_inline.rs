@@ -6,8 +6,7 @@ use std::process::Command;
 use tempfile::tempdir;
 
 use lust::ast::{ItemKind, Span};
-use lust::codegen_zig::aot::{AotCompileOptions, AotCompiler, AotTargetKind};
-use lust::codegen_zig::{CompileOptions, compile_zig, is_zig_available};
+use lust::aot::{AotCompileOptions, AotCompiler, AotTargetKind};
 use lust::intern::Interner;
 use lust::lexer::Lexer;
 use lust::mir::ir::*;
@@ -548,69 +547,6 @@ fn test_aot_release_build_zig_free_runtime_error_parity() {
 }
 
 // ---------------------------------------------------------------------------
-// 12. End-to-End compile_zig Fallback with LUST_NO_ZIG=1
-// ---------------------------------------------------------------------------
-
-#[test]
-fn test_compile_zig_fallback_end_to_end_when_zig_unavailable() {
-    let dir = tempdir().expect("tempdir");
-    let lust_file = dir.path().join("program.lust");
-    let zig_file = dir.path().join("program.zig");
-    let out_bin = dir.path().join("program_bin");
-
-    let source = r#"
-        function multiply(a: int, b: int): int
-            return a * b
-        end
-
-        function main(): int
-            local res: int = multiply(6, 7)
-            println(res)
-            return res
-        end
-    "#;
-
-    fs::write(&lust_file, source).expect("write lust file");
-    // Write placeholder zig file (as main.rs does during lust build)
-    fs::write(&zig_file, "// Placeholder zig source").expect("write zig file");
-
-    let opts = CompileOptions {
-        target_kind: lust::codegen_zig::BuildTargetKind::Executable,
-        release_mode: "ReleaseFast".to_string(),
-        emit_zig: false,
-        emit_header: None,
-        max_memory: None,
-        max_memory_bytes: None,
-        tree_shake: false,
-        strip: false,
-        target_triple: None,
-        cache_dir: None,
-    };
-
-    // Simulate system zig unavailable via environment variable
-    unsafe {
-        std::env::set_var("LUST_NO_ZIG", "1");
-    }
-
-    assert!(!is_zig_available(), "is_zig_available() must be false when LUST_NO_ZIG=1");
-
-    let res = compile_zig(&zig_file, &out_bin, &opts, false);
-
-    // Clean up env var
-    unsafe {
-        std::env::remove_var("LUST_NO_ZIG");
-    }
-
-    let compiled_bin = res.expect("compile_zig fallback must succeed when zig is unavailable");
-    assert!(compiled_bin.exists(), "Compiled binary must exist");
-
-    let output = Command::new(&compiled_bin).output().expect("execute binary");
-    assert_eq!(output.status.code(), Some(42), "Exit code must be 42");
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    assert_eq!(stdout, "42", "Stdout must be 42");
-}
-
-// ---------------------------------------------------------------------------
 // 13. MIR Inliner: Depth Budget Guard
 // ---------------------------------------------------------------------------
 
@@ -758,48 +694,4 @@ fn test_aot_release_build_memory_quota_guard() {
         stderr.contains("memory limit exceeded"),
         "Stderr must report memory limit exceeded, got: {stderr}"
     );
-}
-
-// ---------------------------------------------------------------------------
-// 17. Autonomous AOT CLI Build Module Dispatch (--release without zig)
-// ---------------------------------------------------------------------------
-
-#[test]
-fn test_aot_cli_build_module_dispatch() {
-    #[path = "../src/cli/build.rs"]
-    mod cli_build;
-
-    let dir = tempdir().expect("tempdir");
-    let lust_file = dir.path().join("cli_test.lust");
-    let out_bin = dir.path().join("cli_test_bin");
-
-    let source = r#"
-        function compute(x: int): int
-            return x * 3
-        end
-
-        function main(): int
-            return compute(7)
-        end
-    "#;
-    fs::write(&lust_file, source).expect("write lust file");
-
-    unsafe {
-        std::env::set_var("LUST_NO_ZIG", "1");
-    }
-
-    cli_build::build_command(&[
-        lust_file.to_str().unwrap().to_string(),
-        "--release".to_string(),
-        "-o".to_string(),
-        out_bin.to_str().unwrap().to_string(),
-    ]);
-
-    unsafe {
-        std::env::remove_var("LUST_NO_ZIG");
-    }
-
-    assert!(out_bin.exists(), "Binary built via cli::build::build_command must exist");
-    let output = Command::new(&out_bin).output().expect("execute binary");
-    assert_eq!(output.status.code(), Some(21), "Exit code must be 21 (7 * 3)");
 }

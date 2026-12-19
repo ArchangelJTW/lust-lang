@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use tempfile::tempdir;
 
-use lust::codegen_zig::aot::{AotCompileOptions, AotCompiler};
+use lust::aot::{AotCompileOptions, AotCompiler};
 use lust::data::layout::{CanonicalTypeTag, TargetAbi};
 use lust::mir::ir::*;
 use lust::mir::mir_struct_decode_callee;
@@ -797,7 +797,7 @@ fn test_cli_build_and_aot_dispatch_parity() {
 #[cfg(target_os = "macos")]
 #[test]
 fn test_w3_4_8_c_aot_sensor_reading_direct_offsets_and_objdump() {
-    use lust::codegen_zig::aot::AotTargetKind;
+    use lust::aot::AotTargetKind;
 
     let dir = tempdir().expect("tempdir");
     let mut module = MirModule::new("sensor_bin_aot_mod".into());

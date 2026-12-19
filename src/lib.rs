@@ -20,7 +20,7 @@ pub mod rx;
 #[cfg(feature = "std")]
 pub mod codegen_c;
 #[cfg(feature = "std")]
-pub mod codegen_zig;
+pub mod aot;
 pub mod effect_abi;
 #[cfg(feature = "std")]
 pub mod embed;

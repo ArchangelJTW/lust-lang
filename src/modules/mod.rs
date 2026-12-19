@@ -253,6 +253,31 @@ impl ModuleLoader {
         &self.vfs
     }
 
+    /// Register a binary external extension module (e.g. a `lust_ext_manifest_v1` Rust `.so`/`.dylib`/`.dll`)
+    /// so `use <mod>`, `use <mod> as <alias>`, `use <mod>.<fn>`, `use <mod>.{...}`, and `use <mod>.*`
+    /// resolve cleanly without requiring a `.lust` source file on disk.
+    pub fn register_external_module(&mut self, module_name: impl Into<String>, exports: &[String]) {
+        let name = module_name.into();
+        let mut mod_exports = ModuleExports::default();
+        for fn_name in exports {
+            mod_exports
+                .functions
+                .insert(fn_name.clone(), format!("{name}.{fn_name}"));
+        }
+        self.visited.insert(name.clone());
+        self.cache.insert(
+            name.clone(),
+            LoadedModule {
+                path: name,
+                items: Vec::new(),
+                imports: ModuleImports::default(),
+                exports: mod_exports,
+                init_function: None,
+                source_path: PathBuf::new(),
+            },
+        );
+    }
+
     pub fn with_config(mut self, config: LustConfig) -> Self {
         self.config = config;
         self
@@ -1900,10 +1925,26 @@ impl ModuleLoader {
 /// and imported bare function names (`use foo.bar` / `use foo.*` -> `bar()` becomes `foo.bar()`)
 /// while respecting local variable shadowing.
 pub fn resolve_imports_for_aot(program: &Program) -> Vec<Item> {
+    let mut known_types: HashSet<String> = HashSet::new();
+    for module in &program.modules {
+        for item in &module.items {
+            match &item.kind {
+                crate::ast::ItemKind::Struct(s) => {
+                    known_types.insert(s.name.clone());
+                }
+                crate::ast::ItemKind::Enum(e) => {
+                    known_types.insert(e.name.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+
     let mut all_items = Vec::new();
     for module in &program.modules {
         let mut rewriter = AotImportRewriter {
             imports: &module.imports,
+            known_types: &known_types,
             scopes: Vec::new(),
         };
         for item in &module.items {
@@ -1915,6 +1956,7 @@ pub fn resolve_imports_for_aot(program: &Program) -> Vec<Item> {
 
 struct AotImportRewriter<'a> {
     imports: &'a ModuleImports,
+    known_types: &'a HashSet<String>,
     scopes: Vec<HashSet<String>>,
 }
 
@@ -1937,14 +1979,96 @@ impl<'a> AotImportRewriter<'a> {
         self.scopes.iter().any(|s| s.contains(name))
     }
 
+    fn resolve_type_name(&self, name: &str) -> String {
+        if let Some(fq) = self.imports.type_aliases.get(name) {
+            if self.known_types.contains(fq) {
+                return fq.clone();
+            }
+            if let Some(short) = fq.rsplit('.').next()
+                && self.known_types.contains(short)
+            {
+                return short.to_string();
+            }
+            return fq.clone();
+        }
+        if let Some((prefix, rest)) = name.split_once('.')
+            && let Some(target_mod) = self.imports.module_aliases.get(prefix)
+        {
+            let fq = alloc::format!("{target_mod}.{rest}");
+            if self.known_types.contains(&fq) {
+                return fq;
+            }
+            if self.known_types.contains(rest) {
+                return rest.to_string();
+            }
+        }
+        name.to_string()
+    }
+
+    fn rewrite_type(&self, ty: &crate::ast::Type) -> crate::ast::Type {
+        use alloc::boxed::Box;
+        use crate::ast::{Type, TypeKind};
+        let kind = match &ty.kind {
+            TypeKind::Named(n) => TypeKind::Named(self.resolve_type_name(n)),
+            TypeKind::GenericInstance { name, type_args } => TypeKind::GenericInstance {
+                name: self.resolve_type_name(name),
+                type_args: type_args.iter().map(|a| self.rewrite_type(a)).collect(),
+            },
+            TypeKind::Array(inner) => TypeKind::Array(Box::new(self.rewrite_type(inner))),
+            TypeKind::Map(k, v) => TypeKind::Map(
+                Box::new(self.rewrite_type(k)),
+                Box::new(self.rewrite_type(v)),
+            ),
+            TypeKind::Option(inner) => TypeKind::Option(Box::new(self.rewrite_type(inner))),
+            TypeKind::Result(ok, err) => TypeKind::Result(
+                Box::new(self.rewrite_type(ok)),
+                Box::new(self.rewrite_type(err)),
+            ),
+            TypeKind::Tuple(elems) => {
+                TypeKind::Tuple(elems.iter().map(|t| self.rewrite_type(t)).collect())
+            }
+            TypeKind::Ref(inner) => TypeKind::Ref(Box::new(self.rewrite_type(inner))),
+            TypeKind::MutRef(inner) => TypeKind::MutRef(Box::new(self.rewrite_type(inner))),
+            TypeKind::Function {
+                params,
+                return_type,
+            } => TypeKind::Function {
+                params: params.iter().map(|p| self.rewrite_type(p)).collect(),
+                return_type: Box::new(self.rewrite_type(return_type)),
+            },
+            other => other.clone(),
+        };
+        Type {
+            kind,
+            span: ty.span,
+        }
+    }
+
+    fn flatten_dotted_expr(expr: &crate::ast::Expr) -> Option<Vec<String>> {
+        use crate::ast::ExprKind;
+        match &expr.kind {
+            ExprKind::Identifier(name) => Some(alloc::vec![name.clone()]),
+            ExprKind::FieldAccess { object, field } => {
+                let mut parts = Self::flatten_dotted_expr(object)?;
+                parts.push(field.clone());
+                Some(parts)
+            }
+            _ => None,
+        }
+    }
+
     fn rewrite_item(&mut self, item: &Item) -> Item {
         use crate::ast::ItemKind;
         let kind = match &item.kind {
             ItemKind::Function(f) => {
                 let mut f = f.clone();
                 self.push_scope();
-                for p in &f.params {
+                for p in &mut f.params {
+                    p.ty = self.rewrite_type(&p.ty);
                     self.bind(&p.name);
+                }
+                if let Some(ret) = &f.return_type {
+                    f.return_type = Some(self.rewrite_type(ret));
                 }
                 f.body = self.rewrite_stmts(&f.body);
                 self.pop_scope();
@@ -1952,11 +2076,16 @@ impl<'a> AotImportRewriter<'a> {
             }
             ItemKind::Impl(imp) => {
                 let mut imp = imp.clone();
+                imp.target_type = self.rewrite_type(&imp.target_type);
                 for m in &mut imp.methods {
                     self.push_scope();
                     self.bind("self");
-                    for p in &m.params {
+                    for p in &mut m.params {
+                        p.ty = self.rewrite_type(&p.ty);
                         self.bind(&p.name);
+                    }
+                    if let Some(ret) = &m.return_type {
+                        m.return_type = Some(self.rewrite_type(ret));
                     }
                     m.body = self.rewrite_stmts(&m.body);
                     self.pop_scope();
@@ -1995,11 +2124,19 @@ impl<'a> AotImportRewriter<'a> {
                 let initializer = initializer
                     .as_ref()
                     .map(|inits| inits.iter().map(|e| self.rewrite_expr(e)).collect());
-                for b in bindings {
-                    self.bind(&b.name);
-                }
+                let rewritten_bindings: Vec<_> = bindings
+                    .iter()
+                    .map(|b| {
+                        let mut b = b.clone();
+                        if let Some(ty) = &b.type_annotation {
+                            b.type_annotation = Some(self.rewrite_type(ty));
+                        }
+                        self.bind(&b.name);
+                        b
+                    })
+                    .collect();
                 StmtKind::Local {
-                    bindings: bindings.clone(),
+                    bindings: rewritten_bindings,
                     initializer,
                 }
             }
@@ -2133,15 +2270,18 @@ impl<'a> AotImportRewriter<'a> {
                 }
                 callee.clone()
             }
-            ExprKind::FieldAccess { object, field } => {
-                if let ExprKind::Identifier(alias) = &object.kind
-                    && !self.is_shadowed(alias)
-                    && let Some(target_mod) = self.imports.module_aliases.get(alias)
+            ExprKind::FieldAccess { .. } => {
+                if let Some(parts) = Self::flatten_dotted_expr(callee)
+                    && parts.len() >= 2
+                    && !self.is_shadowed(&parts[0])
                 {
-                    return Expr {
-                        kind: ExprKind::Identifier(alloc::format!("{target_mod}.{field}")),
-                        span: callee.span,
-                    };
+                    if let Some(target_mod) = self.imports.module_aliases.get(&parts[0]) {
+                        let rest = parts[1..].join(".");
+                        return Expr {
+                            kind: ExprKind::Identifier(alloc::format!("{target_mod}.{rest}")),
+                            span: callee.span,
+                        };
+                    }
                 }
                 self.rewrite_expr(callee)
             }
@@ -2154,7 +2294,15 @@ impl<'a> AotImportRewriter<'a> {
         use crate::ast::{Expr, ExprKind, StructLiteralField};
         let kind = match &expr.kind {
             ExprKind::Literal(l) => ExprKind::Literal(l.clone()),
-            ExprKind::Identifier(name) => ExprKind::Identifier(name.clone()),
+            ExprKind::Identifier(name) => {
+                if !self.is_shadowed(name)
+                    && let Some(fq) = self.imports.function_aliases.get(name)
+                {
+                    ExprKind::Identifier(fq.clone())
+                } else {
+                    ExprKind::Identifier(name.clone())
+                }
+            }
             ExprKind::Binary { left, op, right } => ExprKind::Binary {
                 left: Box::new(self.rewrite_expr(left)),
                 op: *op,
@@ -2170,7 +2318,9 @@ impl<'a> AotImportRewriter<'a> {
                 args,
             } => ExprKind::Call {
                 callee: Box::new(self.rewrite_callee(callee)),
-                type_args: type_args.clone(),
+                type_args: type_args
+                    .as_ref()
+                    .map(|tas| tas.iter().map(|t| self.rewrite_type(t)).collect()),
                 args: args.iter().map(|a| self.rewrite_expr(a)).collect(),
             },
             ExprKind::MethodCall {
@@ -2178,12 +2328,40 @@ impl<'a> AotImportRewriter<'a> {
                 method,
                 type_args,
                 args,
-            } => ExprKind::MethodCall {
-                receiver: Box::new(self.rewrite_expr(receiver)),
-                method: method.clone(),
-                type_args: type_args.clone(),
-                args: args.iter().map(|a| self.rewrite_expr(a)).collect(),
-            },
+            } => {
+                if let Some(parts) = Self::flatten_dotted_expr(receiver)
+                    && !parts.is_empty()
+                    && !self.is_shadowed(&parts[0])
+                    && let Some(target_mod) = self.imports.module_aliases.get(&parts[0])
+                {
+                    let mut full = target_mod.clone();
+                    for seg in &parts[1..] {
+                        full.push('.');
+                        full.push_str(seg);
+                    }
+                    full.push('.');
+                    full.push_str(method);
+                    ExprKind::Call {
+                        callee: Box::new(Expr {
+                            kind: ExprKind::Identifier(full),
+                            span: receiver.span,
+                        }),
+                        type_args: type_args
+                            .as_ref()
+                            .map(|tas| tas.iter().map(|t| self.rewrite_type(t)).collect()),
+                        args: args.iter().map(|a| self.rewrite_expr(a)).collect(),
+                    }
+                } else {
+                    ExprKind::MethodCall {
+                        receiver: Box::new(self.rewrite_expr(receiver)),
+                        method: method.clone(),
+                        type_args: type_args
+                            .as_ref()
+                            .map(|tas| tas.iter().map(|t| self.rewrite_type(t)).collect()),
+                        args: args.iter().map(|a| self.rewrite_expr(a)).collect(),
+                    }
+                }
+            }
             ExprKind::FieldAccess { object, field } => {
                 if let ExprKind::Identifier(alias) = &object.kind
                     && !self.is_shadowed(alias)
@@ -2220,7 +2398,7 @@ impl<'a> AotImportRewriter<'a> {
                 ExprKind::Tuple(elems.iter().map(|e| self.rewrite_expr(e)).collect())
             }
             ExprKind::StructLiteral { name, fields } => ExprKind::StructLiteral {
-                name: name.clone(),
+                name: self.resolve_type_name(name),
                 fields: fields
                     .iter()
                     .map(|f| StructLiteralField {
@@ -2235,7 +2413,7 @@ impl<'a> AotImportRewriter<'a> {
                 variant,
                 args,
             } => ExprKind::EnumConstructor {
-                enum_name: enum_name.clone(),
+                enum_name: self.resolve_type_name(enum_name),
                 variant: variant.clone(),
                 args: args.iter().map(|a| self.rewrite_expr(a)).collect(),
             },
@@ -2262,14 +2440,14 @@ impl<'a> AotImportRewriter<'a> {
                 target_type,
             } => ExprKind::Cast {
                 expr: Box::new(self.rewrite_expr(inner)),
-                target_type: target_type.clone(),
+                target_type: self.rewrite_type(target_type),
             },
             ExprKind::TypeCheck {
                 expr: inner,
                 check_type,
             } => ExprKind::TypeCheck {
                 expr: Box::new(self.rewrite_expr(inner)),
-                check_type: check_type.clone(),
+                check_type: self.rewrite_type(check_type),
             },
             ExprKind::IsPattern {
                 expr: inner,

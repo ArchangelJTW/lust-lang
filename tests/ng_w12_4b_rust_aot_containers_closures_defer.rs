@@ -16,7 +16,7 @@ use std::process::Command;
 use tempfile::tempdir;
 
 use lust::ast::Span;
-use lust::codegen_zig::aot::{
+use lust::aot::{
     AotCompileOptions, AotCompiler, AotTargetKind, RustCompileOptions,
 };
 use lust::mir::ir::{

@@ -93,11 +93,30 @@ impl Default for RustEmitterOptions {
     }
 }
 
+/// Exported function signature discovered from a binary `lust_ext_manifest_v1` extension.
+#[derive(Debug, Clone)]
+pub struct RustBinaryExtensionExport {
+    pub name: String,
+    pub params: Vec<String>,
+    pub return_type: String,
+}
+
+/// Binary Rust extension (`.so` / `.dylib` / `.dll`) exporting `lust_ext_manifest_v1`
+/// to be dynamically loaded and called by the emitted Rust AOT binary.
+#[derive(Debug, Clone)]
+pub struct RustBinaryExtension {
+    pub module_name: String,
+    pub library_path: String,
+    pub exports: Vec<RustBinaryExtensionExport>,
+}
+
 /// Extended Cargo & Zero-FFI interop options for Rust AOT emission (`NG-W13-1C`).
 #[derive(Debug, Clone, Default)]
 pub struct RustInteropOptions {
     /// Sanitized Rust crate identifiers linked directly as `rlib` (emitted as `extern crate <ext>;`).
     pub linked_crates: Vec<String>,
+    /// Binary Rust extensions (`.so`/`.dylib`/`.dll` exporting `lust_ext_manifest_v1`) loaded at runtime.
+    pub binary_extensions: Vec<RustBinaryExtension>,
     /// Emit as an `include!()`-compatible module (no crate-level `#![...]` inner attributes and no `fn main()`).
     pub emit_as_include_module: bool,
     /// Emit ergonomic `pub fn` wrapper APIs for user-defined Lust functions (`--emit=rust-crate` and `RustAotBuilder`).
@@ -2136,7 +2155,13 @@ pub fn emit_rust_from_mir_with_interop(
     let ast_meta = AstEffectsMetadata::extract(ast_items);
     let mut module_with_layouts = module.clone();
     register_ast_struct_layouts_in_module(&mut module_with_layouts, ast_items);
-    let extern_ret_types = build_extern_return_type_map(&module_with_layouts, &ast_meta);
+    let mut extern_ret_types = build_extern_return_type_map(&module_with_layouts, &ast_meta);
+    for ext in &interop.binary_extensions {
+        for exp in &ext.exports {
+            let mir_ret = ext_type_str_to_mir(&exp.return_type);
+            extern_ret_types.insert(format!("{}.{}", ext.module_name, exp.name), mir_ret);
+        }
+    }
     let prepared =
         prepare_mir_module_for_rust_aot_with_extern_rets(&module_with_layouts, &extern_ret_types);
     let ctx = ModuleEmitContext::analyze(&prepared, opts, interop, ast_meta);
@@ -2148,6 +2173,9 @@ pub fn emit_rust_from_mir_with_interop(
     emit_module_globals(&mut out, &prepared, &ctx);
     emit_trait_and_service_definitions(&mut out, &ctx);
     emit_suite_v2_runtime_helpers(&mut out, &prepared, &ctx);
+    if !interop.binary_extensions.is_empty() && !opts.no_std {
+        emit_binary_extension_runtime(&mut out, &interop.binary_extensions);
+    }
 
     for func in &prepared.functions {
         emit_function(&mut out, func, &ctx)?;
@@ -3099,6 +3127,25 @@ impl<'m> ModuleEmitContext<'m> {
             param_types,
             return_type,
         })
+    }
+
+    /// Resolves a MIR callee name (`<ext_mod>.<fn>`) to a binary `lust_ext_manifest_v1` extension export.
+    fn resolve_binary_extension_call(
+        &self,
+        callee: &str,
+    ) -> Option<(&RustBinaryExtension, &RustBinaryExtensionExport)> {
+        if self.interop.binary_extensions.is_empty() {
+            return None;
+        }
+        let (mod_part, fn_part) = callee.split_once('.')?;
+        for ext in &self.interop.binary_extensions {
+            if ext.module_name == mod_part {
+                if let Some(exp) = ext.exports.iter().find(|e| e.name == fn_part) {
+                    return Some((ext, exp));
+                }
+            }
+        }
+        None
     }
 
     fn nontail_op_arg_rust_type(&self, mode: &NonTailOpArgMode) -> String {
@@ -5423,6 +5470,573 @@ fn global_rust_storage_type(ty: &MirType, ctx: &ModuleEmitContext<'_>) -> (Strin
             "Default::default()".to_string(),
         ),
     }
+}
+
+fn ext_type_str_to_mir(ty: &str) -> MirType {
+    match ty.trim().to_ascii_lowercase().as_str() {
+        "int" | "i64" => MirType::Int,
+        "float" | "f64" => MirType::Float,
+        "bool" => MirType::Bool,
+        "string" | "str" => MirType::String,
+        "unit" | "void" | "()" | "nil" => MirType::Unit,
+        _ => MirType::Unknown,
+    }
+}
+
+fn emit_binary_extension_runtime(out: &mut String, extensions: &[RustBinaryExtension]) {
+    out.push_str(
+        r#"// Binary Rust extension C-ABI runtime (`lust_ext_manifest_v1`)
+#[allow(dead_code, non_camel_case_types)]
+mod __lust_ext_rt {
+    use core::ffi::{c_char, c_int, c_void, CStr};
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::ffi::CString;
+    use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock};
+    use lust_aot_rt::{AotError, AotValue};
+
+    #[cfg(unix)]
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+
+    #[cfg(windows)]
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryA(lp_lib_file_name: *const c_char) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum LustExtValTag {
+        Nil = 0,
+        Bool = 1,
+        Int = 2,
+        Float = 3,
+        String = 4,
+        Handle = 5,
+        ValueHandle = 6,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub union LustExtValPayload {
+        pub bool_val: bool,
+        pub int_val: i64,
+        pub float_val: f64,
+        pub str_val: *const c_char,
+        pub handle_val: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct LustExtVal {
+        pub tag: LustExtValTag,
+        pub payload: LustExtValPayload,
+    }
+
+    impl Default for LustExtVal {
+        fn default() -> Self {
+            Self {
+                tag: LustExtValTag::Nil,
+                payload: LustExtValPayload { int_val: 0 },
+            }
+        }
+    }
+
+    pub type LustExtCleanFn = unsafe extern "C" fn(*mut c_void);
+    pub type LustExtNativeFn = unsafe extern "C" fn(
+        host: *const LustExtHostV1,
+        args: *const LustExtVal,
+        args_len: usize,
+        out_val: *mut LustExtVal,
+    ) -> i32;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct LustExtHostV1 {
+        pub abi_version: u32,
+        pub struct_size: u32,
+        pub vm_or_runtime_ptr: *mut c_void,
+        pub charge_gas: unsafe extern "C" fn(*mut c_void, u64) -> i32,
+        pub check_interrupt: unsafe extern "C" fn(*mut c_void, *mut u32) -> i32,
+        pub try_reserve_memory: unsafe extern "C" fn(*mut c_void, usize, *mut u64) -> i32,
+        pub commit_memory: unsafe extern "C" fn(*mut c_void, u64, usize) -> i32,
+        pub rollback_memory: unsafe extern "C" fn(*mut c_void, u64) -> i32,
+        pub acquire_resource: unsafe extern "C" fn(*mut c_void, u64, *mut c_void, LustExtCleanFn, *mut u64) -> i32,
+        pub release_resource: unsafe extern "C" fn(*mut c_void, u64) -> i32,
+        pub host_alloc_value_bytes: unsafe extern "C" fn(*mut c_void, usize, *mut *mut u8) -> i32,
+        pub host_free_value_bytes: unsafe extern "C" fn(*mut c_void, *mut u8, usize),
+        pub call_value: unsafe extern "C" fn(*mut c_void, u64, *const LustExtVal, usize, *mut LustExtVal) -> i32,
+        pub value_clone: unsafe extern "C" fn(*mut c_void, u64, *mut u64) -> i32,
+        pub value_release: unsafe extern "C" fn(*mut c_void, u64) -> i32,
+        pub value_kind: unsafe extern "C" fn(*mut c_void, u64, *mut u32) -> i32,
+        pub array_new: unsafe extern "C" fn(*mut c_void, *mut u64) -> i32,
+        pub array_len: unsafe extern "C" fn(*mut c_void, u64, *mut usize) -> i32,
+        pub array_get: unsafe extern "C" fn(*mut c_void, u64, usize, *mut LustExtVal) -> i32,
+        pub array_push: unsafe extern "C" fn(*mut c_void, u64, *const LustExtVal) -> i32,
+        pub map_new: unsafe extern "C" fn(*mut c_void, *mut u64) -> i32,
+        pub map_get: unsafe extern "C" fn(*mut c_void, u64, *const c_char, *mut LustExtVal) -> i32,
+        pub map_set: unsafe extern "C" fn(*mut c_void, u64, *const c_char, *const LustExtVal) -> i32,
+        pub register_struct: unsafe extern "C" fn(*mut c_void, *const c_char, *const *const c_char, *const *const c_char, usize) -> i32,
+        pub struct_new: unsafe extern "C" fn(*mut c_void, *const c_char, *mut u64) -> i32,
+        pub struct_get_field: unsafe extern "C" fn(*mut c_void, u64, *const c_char, *mut LustExtVal) -> i32,
+        pub struct_set_field: unsafe extern "C" fn(*mut c_void, u64, *const c_char, *const LustExtVal) -> i32,
+        pub option_some: unsafe extern "C" fn(*mut c_void, *const LustExtVal, *mut u64) -> i32,
+        pub option_none: unsafe extern "C" fn(*mut c_void, *mut u64) -> i32,
+        pub result_ok: unsafe extern "C" fn(*mut c_void, *const LustExtVal, *mut u64) -> i32,
+        pub result_err: unsafe extern "C" fn(*mut c_void, *const LustExtVal, *mut u64) -> i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct LustExtExportMeta {
+        pub name: *const c_char,
+        pub params: *const *const c_char,
+        pub params_len: usize,
+        pub return_type: *const c_char,
+        pub doc: *const c_char,
+        pub purity: u8,
+        pub required_capability: *const c_char,
+        pub deterministic: bool,
+        pub fn_ptr: Option<LustExtNativeFn>,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct LustExtManifestV1 {
+        pub abi_version: u32,
+        pub module_name: *const c_char,
+        pub exports: *const LustExtExportMeta,
+        pub exports_len: usize,
+    }
+
+    std::thread_local! {
+        static ALLOCS: RefCell<HashMap<usize, usize>> = RefCell::new(HashMap::new());
+        static HANDLES: RefCell<Vec<Option<AotValue>>> = RefCell::new(Vec::new());
+    }
+
+    fn insert_handle(v: AotValue) -> u64 {
+        HANDLES.with(|h| {
+            let mut tbl = h.borrow_mut();
+            tbl.push(Some(v));
+            tbl.len() as u64
+        })
+    }
+
+    fn take_handle(id: u64) -> Option<AotValue> {
+        if id == 0 { return None; }
+        HANDLES.with(|h| h.borrow_mut().get_mut((id - 1) as usize).and_then(|s| s.clone()))
+    }
+
+    unsafe extern "C" fn host_ok_u64(_: *mut c_void, _: u64) -> i32 { 0 }
+    unsafe extern "C" fn host_check_interrupt(_: *mut c_void, out: *mut u32) -> i32 {
+        if !out.is_null() { unsafe { *out = 0; } }
+        0
+    }
+    unsafe extern "C" fn host_try_reserve(_: *mut c_void, _: usize, out: *mut u64) -> i32 {
+        if !out.is_null() { unsafe { *out = 1; } }
+        0
+    }
+    unsafe extern "C" fn host_commit(_: *mut c_void, _: u64, _: usize) -> i32 { 0 }
+    unsafe extern "C" fn host_acquire(_: *mut c_void, _: u64, _: *mut c_void, _: LustExtCleanFn, out: *mut u64) -> i32 {
+        if !out.is_null() { unsafe { *out = 1; } }
+        0
+    }
+    unsafe extern "C" fn host_alloc_bytes(_: *mut c_void, len: usize, out_ptr: *mut *mut u8) -> i32 {
+        if out_ptr.is_null() { return 1; }
+        let sz = len.max(1);
+        let Ok(layout) = std::alloc::Layout::from_size_align(sz, 1) else { return 3; };
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        if ptr.is_null() { return 3; }
+        ALLOCS.with(|a| { a.borrow_mut().insert(ptr as usize, sz); });
+        unsafe { *out_ptr = ptr; }
+        0
+    }
+    unsafe extern "C" fn host_free_bytes(_: *mut c_void, ptr: *mut u8, len: usize) {
+        if ptr.is_null() { return; }
+        let sz = ALLOCS.with(|a| a.borrow_mut().remove(&(ptr as usize))).unwrap_or(len.max(1));
+        if let Ok(layout) = std::alloc::Layout::from_size_align(sz, 1) {
+            unsafe { std::alloc::dealloc(ptr, layout); }
+        }
+    }
+    unsafe extern "C" fn host_unsupported_call(_: *mut c_void, _: u64, _: *const LustExtVal, _: usize, _: *mut LustExtVal) -> i32 { 1 }
+    unsafe extern "C" fn host_value_clone(_: *mut c_void, id: u64, out: *mut u64) -> i32 {
+        let Some(v) = take_handle(id) else { return 5; };
+        if !out.is_null() { unsafe { *out = insert_handle(v); } }
+        0
+    }
+    unsafe extern "C" fn host_value_release(_: *mut c_void, id: u64) -> i32 {
+        if id > 0 {
+            HANDLES.with(|h| { if let Some(s) = h.borrow_mut().get_mut((id - 1) as usize) { *s = None; } });
+        }
+        0
+    }
+    unsafe extern "C" fn host_value_kind(_: *mut c_void, id: u64, out: *mut u32) -> i32 {
+        let Some(v) = take_handle(id) else { return 5; };
+        let k = match v {
+            AotValue::Nil => 0,
+            AotValue::Bool(_) => 1,
+            AotValue::Int(_) => 2,
+            AotValue::Float(_) => 3,
+            AotValue::Str(_) => 4,
+            AotValue::Array(_) => 5,
+            AotValue::Map(_) => 6,
+            AotValue::Struct(_) => 7,
+            AotValue::Enum(_) => 8,
+            _ => 0,
+        };
+        if !out.is_null() { unsafe { *out = k; } }
+        0
+    }
+    unsafe extern "C" fn host_array_new(_: *mut c_void, out: *mut u64) -> i32 {
+        if !out.is_null() { unsafe { *out = insert_handle(AotValue::array(Vec::new())); } }
+        0
+    }
+    unsafe extern "C" fn host_array_len(_: *mut c_void, id: u64, out: *mut usize) -> i32 {
+        let Some(AotValue::Array(arr)) = take_handle(id) else { return 5; };
+        if !out.is_null() { unsafe { *out = arr.borrow().len(); } }
+        0
+    }
+    unsafe extern "C" fn host_array_get(_: *mut c_void, id: u64, idx: usize, out: *mut LustExtVal) -> i32 {
+        let Some(AotValue::Array(arr)) = take_handle(id) else { return 5; };
+        let v = arr.borrow().get(idx).cloned().unwrap_or(AotValue::Nil);
+        if !out.is_null() { unsafe { *out = aot_to_ext_val(v); } }
+        0
+    }
+    unsafe extern "C" fn host_array_push(_: *mut c_void, id: u64, val: *const LustExtVal) -> i32 {
+        let Some(AotValue::Array(arr)) = take_handle(id) else { return 5; };
+        if val.is_null() { return 1; }
+        let v = unsafe { ext_val_to_aot(*val) };
+        arr.borrow_mut().push(v);
+        0
+    }
+    unsafe extern "C" fn host_map_new(_: *mut c_void, out: *mut u64) -> i32 {
+        if !out.is_null() { unsafe { *out = insert_handle(AotValue::map()); } }
+        0
+    }
+    unsafe extern "C" fn host_map_get(_: *mut c_void, id: u64, key: *const c_char, out: *mut LustExtVal) -> i32 {
+        let Some(AotValue::Map(m)) = take_handle(id) else { return 5; };
+        if key.is_null() { return 1; }
+        let k = unsafe { CStr::from_ptr(key) }.to_string_lossy().into_owned();
+        let v = m.borrow().get(&lust_aot_rt::AotKey::Str(k.into())).cloned().unwrap_or(AotValue::Nil);
+        if !out.is_null() { unsafe { *out = aot_to_ext_val(v); } }
+        0
+    }
+    unsafe extern "C" fn host_map_set(_: *mut c_void, id: u64, key: *const c_char, val: *const LustExtVal) -> i32 {
+        let Some(AotValue::Map(m)) = take_handle(id) else { return 5; };
+        if key.is_null() || val.is_null() { return 1; }
+        let k = unsafe { CStr::from_ptr(key) }.to_string_lossy().into_owned();
+        let v = unsafe { ext_val_to_aot(*val) };
+        m.borrow_mut().insert(lust_aot_rt::AotKey::Str(k.into()), v);
+        0
+    }
+    unsafe extern "C" fn host_register_struct(_: *mut c_void, _: *const c_char, _: *const *const c_char, _: *const *const c_char, _: usize) -> i32 { 0 }
+    unsafe extern "C" fn host_struct_new(_: *mut c_void, _: *const c_char, out: *mut u64) -> i32 {
+        if !out.is_null() { unsafe { *out = insert_handle(AotValue::map()); } }
+        0
+    }
+    unsafe extern "C" fn host_struct_get(ctx: *mut c_void, id: u64, field: *const c_char, out: *mut LustExtVal) -> i32 {
+        unsafe { host_map_get(ctx, id, field, out) }
+    }
+    unsafe extern "C" fn host_struct_set(ctx: *mut c_void, id: u64, field: *const c_char, val: *const LustExtVal) -> i32 {
+        unsafe { host_map_set(ctx, id, field, val) }
+    }
+    unsafe extern "C" fn host_option_some(_: *mut c_void, val: *const LustExtVal, out: *mut u64) -> i32 {
+        if val.is_null() || out.is_null() { return 1; }
+        let v = unsafe { ext_val_to_aot(*val) };
+        unsafe { *out = insert_handle(v); }
+        0
+    }
+    unsafe extern "C" fn host_option_none(_: *mut c_void, out: *mut u64) -> i32 {
+        if !out.is_null() { unsafe { *out = insert_handle(AotValue::Nil); } }
+        0
+    }
+    unsafe extern "C" fn host_result_ok(ctx: *mut c_void, val: *const LustExtVal, out: *mut u64) -> i32 {
+        unsafe { host_option_some(ctx, val, out) }
+    }
+    unsafe extern "C" fn host_result_err(ctx: *mut c_void, val: *const LustExtVal, out: *mut u64) -> i32 {
+        unsafe { host_option_some(ctx, val, out) }
+    }
+
+    fn make_host() -> LustExtHostV1 {
+        LustExtHostV1 {
+            abi_version: 1,
+            struct_size: core::mem::size_of::<LustExtHostV1>() as u32,
+            vm_or_runtime_ptr: core::ptr::null_mut(),
+            charge_gas: host_ok_u64,
+            check_interrupt: host_check_interrupt,
+            try_reserve_memory: host_try_reserve,
+            commit_memory: host_commit,
+            rollback_memory: host_ok_u64,
+            acquire_resource: host_acquire,
+            release_resource: host_ok_u64,
+            host_alloc_value_bytes: host_alloc_bytes,
+            host_free_value_bytes: host_free_bytes,
+            call_value: host_unsupported_call,
+            value_clone: host_value_clone,
+            value_release: host_value_release,
+            value_kind: host_value_kind,
+            array_new: host_array_new,
+            array_len: host_array_len,
+            array_get: host_array_get,
+            array_push: host_array_push,
+            map_new: host_map_new,
+            map_get: host_map_get,
+            map_set: host_map_set,
+            register_struct: host_register_struct,
+            struct_new: host_struct_new,
+            struct_get_field: host_struct_get,
+            struct_set_field: host_struct_set,
+            option_some: host_option_some,
+            option_none: host_option_none,
+            result_ok: host_result_ok,
+            result_err: host_result_err,
+        }
+    }
+
+    fn aot_to_ext_val(v: AotValue) -> LustExtVal {
+        match v {
+            AotValue::Nil => LustExtVal::default(),
+            AotValue::Bool(b) => LustExtVal { tag: LustExtValTag::Bool, payload: LustExtValPayload { bool_val: b } },
+            AotValue::Int(i) => LustExtVal { tag: LustExtValTag::Int, payload: LustExtValPayload { int_val: i } },
+            AotValue::Float(f) => LustExtVal { tag: LustExtValTag::Float, payload: LustExtValPayload { float_val: f } },
+            AotValue::Str(s) => {
+                let bytes = s.as_bytes();
+                let mut ptr: *mut u8 = core::ptr::null_mut();
+                if unsafe { host_alloc_bytes(core::ptr::null_mut(), bytes.len() + 1, &mut ptr) } == 0 && !ptr.is_null() {
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+                        *ptr.add(bytes.len()) = 0;
+                    }
+                    LustExtVal { tag: LustExtValTag::String, payload: LustExtValPayload { str_val: ptr as *const c_char } }
+                } else {
+                    LustExtVal::default()
+                }
+            }
+            other => LustExtVal { tag: LustExtValTag::ValueHandle, payload: LustExtValPayload { handle_val: insert_handle(other) } },
+        }
+    }
+
+    unsafe fn ext_val_to_aot(v: LustExtVal) -> AotValue {
+        match v.tag {
+            LustExtValTag::Nil => AotValue::Nil,
+            LustExtValTag::Bool => AotValue::Bool(unsafe { v.payload.bool_val }),
+            LustExtValTag::Int => AotValue::Int(unsafe { v.payload.int_val }),
+            LustExtValTag::Float => AotValue::Float(unsafe { v.payload.float_val }),
+            LustExtValTag::String => {
+                let p = unsafe { v.payload.str_val };
+                if p.is_null() {
+                    AotValue::str(String::new())
+                } else {
+                    let s = unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
+                    let was_host_alloc = ALLOCS.with(|a| a.borrow().contains_key(&(p as usize)));
+                    if was_host_alloc {
+                        unsafe { host_free_bytes(core::ptr::null_mut(), p as *mut u8, s.len() + 1); }
+                    }
+                    AotValue::str(s)
+                }
+            }
+            LustExtValTag::Handle => AotValue::Int(unsafe { v.payload.handle_val } as i64),
+            LustExtValTag::ValueHandle => take_handle(unsafe { v.payload.handle_val }).unwrap_or(AotValue::Nil),
+        }
+    }
+
+    struct LoadedExt {
+        exports: HashMap<String, usize>,
+    }
+
+    static REGISTRY: OnceLock<Mutex<HashMap<String, LoadedExt>>> = OnceLock::new();
+
+    fn open_library(build_path: &str) -> Result<*mut c_void, AotError> {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        let bp = PathBuf::from(build_path);
+        if let (Ok(exe), Some(fname)) = (std::env::current_exe(), bp.file_name()) {
+            if let Some(dir) = exe.parent() {
+                candidates.push(dir.join(fname));
+            }
+        }
+        candidates.push(bp.clone());
+        if let Some(fname) = bp.file_name() {
+            candidates.push(PathBuf::from(fname));
+        }
+        for cand in candidates {
+            let Ok(cpath) = CString::new(cand.to_string_lossy().as_bytes()) else { continue };
+            #[cfg(unix)]
+            let handle = unsafe {
+                #[cfg(target_os = "macos")]
+                const FLAGS: c_int = 2 | 4; // RTLD_NOW | RTLD_LOCAL
+                #[cfg(not(target_os = "macos"))]
+                const FLAGS: c_int = 2; // RTLD_NOW | RTLD_LOCAL
+                dlopen(cpath.as_ptr(), FLAGS)
+            };
+            #[cfg(windows)]
+            let handle = unsafe { LoadLibraryA(cpath.as_ptr()) };
+            if !handle.is_null() {
+                return Ok(handle);
+            }
+        }
+        Err(AotError::UserError(format!("Failed to load binary Lust extension '{build_path}'")))
+    }
+
+    fn load_symbol(handle: *mut c_void, sym: &[u8]) -> *mut c_void {
+        #[cfg(unix)]
+        unsafe { dlsym(handle, sym.as_ptr() as *const c_char) }
+        #[cfg(windows)]
+        unsafe { GetProcAddress(handle, sym.as_ptr() as *const c_char) }
+    }
+
+    fn library_path_for(module_name: &str) -> Option<&'static str> {
+        match module_name {
+"#,
+    );
+    for ext in extensions {
+        let _ = writeln!(
+            out,
+            "            {:?} => Some({:?}),",
+            ext.module_name, ext.library_path
+        );
+    }
+    out.push_str(
+        r#"            _ => None,
+        }
+    }
+
+    fn resolve_fn(module_name: &str, fn_name: &str) -> Result<LustExtNativeFn, AotError> {
+        let reg = REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut map = reg.lock().map_err(|_| AotError::UserError(String::from("extension registry lock poisoned")))?;
+        if !map.contains_key(module_name) {
+            let lib_path = library_path_for(module_name).ok_or_else(|| {
+                AotError::UserError(format!("Unknown binary extension module '{module_name}'"))
+            })?;
+            let handle = open_library(lib_path)?;
+            let manifest_sym = load_symbol(handle, b"lust_ext_manifest_v1\0");
+            if manifest_sym.is_null() {
+                return Err(AotError::UserError(format!("Extension '{module_name}' missing symbol 'lust_ext_manifest_v1'")));
+            }
+            let manifest_fn: unsafe extern "C" fn() -> *const LustExtManifestV1 = unsafe { core::mem::transmute(manifest_sym) };
+            let manifest_ptr = unsafe { manifest_fn() };
+            if manifest_ptr.is_null() {
+                return Err(AotError::UserError(format!("Extension '{module_name}' returned null manifest")));
+            }
+            let manifest = unsafe { &*manifest_ptr };
+            if manifest.abi_version != 1 {
+                return Err(AotError::UserError(format!("Extension '{module_name}' unsupported ABI version {}", manifest.abi_version)));
+            }
+            let mut exports = HashMap::new();
+            if !manifest.exports.is_null() && manifest.exports_len > 0 {
+                let slice = unsafe { core::slice::from_raw_parts(manifest.exports, manifest.exports_len) };
+                for exp in slice {
+                    if !exp.name.is_null() {
+                        if let Some(fp) = exp.fn_ptr {
+                            let name = unsafe { CStr::from_ptr(exp.name) }.to_string_lossy().into_owned();
+                            exports.insert(name, fp as usize);
+                        }
+                    }
+                }
+            }
+            let init_sym = load_symbol(handle, b"lust_ext_init_v1\0");
+            if !init_sym.is_null() {
+                let init_fn: unsafe extern "C" fn(*const LustExtHostV1) -> i32 = unsafe { core::mem::transmute(init_sym) };
+                let host = make_host();
+                let st = unsafe { init_fn(&host) };
+                if st != 0 {
+                    return Err(AotError::UserError(format!("Extension '{module_name}' lust_ext_init_v1 failed with status {st}")));
+                }
+            }
+            map.insert(module_name.to_string(), LoadedExt { exports });
+        }
+        let ext = map.get(module_name).unwrap();
+        let addr = ext.exports.get(fn_name).copied().ok_or_else(|| {
+            AotError::UserError(format!("Extension '{module_name}' does not export function '{fn_name}'"))
+        })?;
+        Ok(unsafe { core::mem::transmute::<usize, LustExtNativeFn>(addr) })
+    }
+
+    pub enum ExtArg {
+        Nil,
+        Bool(bool),
+        Int(i64),
+        Float(f64),
+        Str(String),
+        Value(AotValue),
+    }
+
+    pub struct ExtRet(pub AotValue);
+
+    impl ExtRet {
+        pub fn into_i64(self) -> i64 {
+            match self.0 {
+                AotValue::Int(i) => i,
+                AotValue::Float(f) => f as i64,
+                AotValue::Bool(b) => if b { 1 } else { 0 },
+                _ => 0,
+            }
+        }
+        pub fn into_f64(self) -> f64 {
+            match self.0 {
+                AotValue::Float(f) => f,
+                AotValue::Int(i) => i as f64,
+                _ => 0.0,
+            }
+        }
+        pub fn into_bool(self) -> bool {
+            match self.0 {
+                AotValue::Bool(b) => b,
+                AotValue::Int(i) => i != 0,
+                AotValue::Nil => false,
+                _ => true,
+            }
+        }
+        pub fn into_string(self) -> String {
+            match self.0 {
+                AotValue::Str(s) => s.to_string(),
+                other => other.to_display_string(),
+            }
+        }
+        pub fn into_value(self) -> AotValue {
+            self.0
+        }
+    }
+
+    pub fn call_ext(module_name: &str, fn_name: &str, args: &[ExtArg]) -> Result<ExtRet, AotError> {
+        let fp = resolve_fn(module_name, fn_name)?;
+        let host = make_host();
+        let mut cstrings: Vec<CString> = Vec::new();
+        let mut raw_args: Vec<LustExtVal> = Vec::with_capacity(args.len());
+        for a in args {
+            match a {
+                ExtArg::Nil => raw_args.push(LustExtVal::default()),
+                ExtArg::Bool(b) => raw_args.push(LustExtVal { tag: LustExtValTag::Bool, payload: LustExtValPayload { bool_val: *b } }),
+                ExtArg::Int(i) => raw_args.push(LustExtVal { tag: LustExtValTag::Int, payload: LustExtValPayload { int_val: *i } }),
+                ExtArg::Float(f) => raw_args.push(LustExtVal { tag: LustExtValTag::Float, payload: LustExtValPayload { float_val: *f } }),
+                ExtArg::Str(s) => {
+                    let cs = CString::new(s.as_str()).unwrap_or_else(|_| CString::new("").unwrap());
+                    let ptr = cs.as_ptr();
+                    cstrings.push(cs);
+                    raw_args.push(LustExtVal { tag: LustExtValTag::String, payload: LustExtValPayload { str_val: ptr } });
+                }
+                ExtArg::Value(v) => raw_args.push(aot_to_ext_val(v.clone())),
+            }
+        }
+        let mut out_val = LustExtVal::default();
+        let status = unsafe { fp(&host, raw_args.as_ptr(), raw_args.len(), &mut out_val) };
+        drop(cstrings);
+        match status {
+            0 => Ok(ExtRet(unsafe { ext_val_to_aot(out_val) })),
+            2 => Err(AotError::OutOfGas { limit: 0, used: 0 }),
+            3 => Err(AotError::OutOfMemory { limit_bytes: 0, requested_bytes: 0 }),
+            7 => Err(AotError::CapabilityDenied("ffi")),
+            code => Err(AotError::UserError(format!("Extension '{module_name}.{fn_name}' failed with status {code}"))),
+        }
+    }
+}
+
+"#,
+    );
 }
 
 fn emit_module_globals(out: &mut String, module: &MirModule, ctx: &ModuleEmitContext<'_>) {
@@ -16324,6 +16938,73 @@ impl<'a, 'm> FnEmitter<'a, 'm> {
                 let dst_ty = self.place_mir_type(destination);
                 let final_expr =
                     self.coerce_expr_to_type(&call_expr, &ext_call.return_type, &dst_ty);
+                self.emit_assign_place_val(destination, &final_expr, indent);
+            }
+            return Ok(());
+        }
+
+        // Binary Rust extension call (`lust_ext_manifest_v1` C-ABI `.so`/`.dylib`/`.dll`)
+        if !self.ctx.fn_metas.contains_key(callee)
+            && let Some((ext_mod, ext_export)) = self.ctx.resolve_binary_extension_call(callee)
+        {
+            let mut ext_args: Vec<String> = Vec::with_capacity(args.len());
+            for (i, arg) in args.iter().enumerate() {
+                let param_ty = ext_export
+                    .params
+                    .get(i)
+                    .map(|s| ext_type_str_to_mir(s))
+                    .unwrap_or_else(|| operand_mir_type(arg, self.func));
+                let arg_expr = match param_ty {
+                    MirType::Int => format!(
+                        "__lust_ext_rt::ExtArg::Int({})",
+                        self.emit_operand_owned(arg, &MirType::Int)
+                    ),
+                    MirType::Float => format!(
+                        "__lust_ext_rt::ExtArg::Float({})",
+                        self.emit_operand_owned(arg, &MirType::Float)
+                    ),
+                    MirType::Bool => format!(
+                        "__lust_ext_rt::ExtArg::Bool({})",
+                        self.emit_operand_owned(arg, &MirType::Bool)
+                    ),
+                    MirType::String => format!(
+                        "__lust_ext_rt::ExtArg::Str(alloc::string::String::from({}))",
+                        self.emit_operand_str_ref(arg)
+                    ),
+                    MirType::Unit => "__lust_ext_rt::ExtArg::Nil".to_string(),
+                    _ => format!(
+                        "__lust_ext_rt::ExtArg::Value({})",
+                        self.emit_operand_value(arg)
+                    ),
+                };
+                ext_args.push(arg_expr);
+            }
+            let mod_lit = format!("{:?}", ext_mod.module_name);
+            let fn_lit = format!("{:?}", ext_export.name);
+            let ret_ty = ext_type_str_to_mir(&ext_export.return_type);
+            let raw_call = format!(
+                "__lust_ext_rt::call_ext({mod_lit}, {fn_lit}, &[{}])",
+                ext_args.join(", ")
+            );
+            let unwrapped = if self.meta.can_fail || self.in_cleanup_closure.is_some() {
+                format!("{raw_call}?")
+            } else {
+                format!(
+                    "{raw_call}.unwrap_or_else(|e| {{ eprintln!(\"Extension error: {{e}}\"); std::process::exit(1); }})"
+                )
+            };
+            if self.dest_is_omitted(destination) || ret_ty == MirType::Unit {
+                let _ = writeln!(self.out, "{pad}let _ = {unwrapped};");
+            } else {
+                let typed_val = match ret_ty {
+                    MirType::Int => format!("({unwrapped}).into_i64()"),
+                    MirType::Float => format!("({unwrapped}).into_f64()"),
+                    MirType::Bool => format!("({unwrapped}).into_bool()"),
+                    MirType::String => format!("({unwrapped}).into_string()"),
+                    _ => format!("({unwrapped}).into_value()"),
+                };
+                let dst_ty = self.place_mir_type(destination);
+                let final_expr = self.coerce_expr_to_type(&typed_val, &ret_ty, &dst_ty);
                 self.emit_assign_place_val(destination, &final_expr, indent);
             }
             return Ok(());

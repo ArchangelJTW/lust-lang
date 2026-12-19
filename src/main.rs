@@ -316,7 +316,6 @@ fn main() {
         i += 1;
     }
 
-    let mut is_zig_aot = false;
     let mut is_rust_aot = false;
     if let Some(mode) = backend_mode {
         match mode.to_ascii_lowercase().as_str() {
@@ -330,18 +329,21 @@ fn main() {
                 use_mir = true;
                 cranelift_jit = true;
             }
-            "zig" | "aot" => {
-                is_zig_aot = true;
-            }
-            "rust" => {
+            "rust" | "aot" => {
                 is_rust_aot = true;
+            }
+            "zig" => {
+                eprintln!(
+                    "Error: the Zig AOT backend has been deprecated and removed. Use --backend rust or --backend c instead."
+                );
+                process::exit(1);
             }
             "auto" => {
                 // Auto: default VM with JIT/MIR
             }
             other => {
                 eprintln!(
-                    "Error: unknown backend '{}'. Supported backends for run: vm, mir, cranelift, zig, rust, auto",
+                    "Error: unknown backend '{}'. Supported backends for run: vm, mir, cranelift, rust, aot, auto",
                     other
                 );
                 process::exit(1);
@@ -374,8 +376,6 @@ fn main() {
     if let Some(file) = script_file {
         if is_rust_aot {
             run_file_rust_aot(&file, pure_core);
-        } else if is_zig_aot {
-            run_file_zig_aot(&file);
         } else {
             run_file_with_options(
                 &file,
@@ -1607,15 +1607,14 @@ fn build_command(args: &[String]) {
     let mut backend = "c".to_string();
     let mut backend_explicit = false;
     let mut output_bin = None;
-    let mut emit_zig = false;
     let mut emit_c = false;
     let mut emit_rs = false;
     let mut emit_rust_crate = false;
     let mut no_std = false;
-    let mut gas_metering = lust::codegen_zig::aot::GasMetering::None;
+    let mut gas_metering = lust::aot::GasMetering::None;
     let mut gas_limit: Option<u64> = None;
     let mut emit_header_requested = false;
-    let mut opts = lust::codegen_zig::CompileOptions::default();
+    let mut opts = lust::aot::CompileOptions::default();
     let mut link_libraries: Vec<PathBuf> = Vec::new();
     let mut link_dirs: Vec<PathBuf> = Vec::new();
     let mut allow_ffi = true;
@@ -1668,7 +1667,7 @@ fn build_command(args: &[String]) {
             "--backend" => {
                 index += 1;
                 let Some(val) = args.get(index) else {
-                    eprintln!("Error: --backend requires a backend name (c, mir-c, zig, rust, mir-zig, mir, cranelift-aot)");
+                    eprintln!("Error: --backend requires a backend name (c, mir-c, rust, mir, cranelift-aot)");
                     process::exit(1);
                 };
                 backend = val.clone();
@@ -1687,10 +1686,10 @@ fn build_command(args: &[String]) {
                 output_bin = Some(PathBuf::from(val));
             }
             "--cdylib" | "--dylib" => {
-                opts.target_kind = lust::codegen_zig::BuildTargetKind::SharedLibrary;
+                opts.target_kind = lust::aot::BuildTargetKind::SharedLibrary;
             }
             "--staticlib" => {
-                opts.target_kind = lust::codegen_zig::BuildTargetKind::StaticLibrary;
+                opts.target_kind = lust::aot::BuildTargetKind::StaticLibrary;
             }
             "--emit-h" => {
                 emit_header_requested = true;
@@ -1704,7 +1703,8 @@ fn build_command(args: &[String]) {
                 }
             }
             "--emit-zig" => {
-                emit_zig = true;
+                eprintln!("Error: --emit-zig has been deprecated and removed along with the Zig AOT backend.");
+                process::exit(1);
             }
             "--emit-c" => {
                 emit_c = true;
@@ -1721,7 +1721,7 @@ fn build_command(args: &[String]) {
                     process::exit(1);
                 };
                 opts.max_memory = Some(val.clone());
-                opts.max_memory_bytes = lust::codegen_zig::parse_memory_size(val);
+                opts.max_memory_bytes = lust::aot::parse_memory_size(val);
                 if opts.max_memory_bytes.is_none() {
                     eprintln!("Error: invalid memory size '{}'", val);
                     process::exit(1);
@@ -1762,18 +1762,21 @@ fn build_command(args: &[String]) {
                 index += 1;
                 let Some(val) = args.get(index) else {
                     eprintln!(
-                        "Error: --emit requires a kind (rust-crate, rs, zig, c)"
+                        "Error: --emit requires a kind (rust-crate, rs, c)"
                     );
                     process::exit(1);
                 };
                 match val.to_ascii_lowercase().as_str() {
                     "rust-crate" | "rust_crate" => emit_rust_crate = true,
                     "rs" | "rust" => emit_rs = true,
-                    "zig" => emit_zig = true,
+                    "zig" => {
+                        eprintln!("Error: --emit zig has been deprecated and removed along with the Zig AOT backend.");
+                        process::exit(1);
+                    }
                     "c" => emit_c = true,
                     other => {
                         eprintln!(
-                            "Error: unknown --emit kind '{}'. Supported: rust-crate, rs, zig, c",
+                            "Error: unknown --emit kind '{}'. Supported: rust-crate, rs, c",
                             other
                         );
                         process::exit(1);
@@ -1785,11 +1788,14 @@ fn build_command(args: &[String]) {
                 match val.to_ascii_lowercase().as_str() {
                     "rust-crate" | "rust_crate" => emit_rust_crate = true,
                     "rs" | "rust" => emit_rs = true,
-                    "zig" => emit_zig = true,
+                    "zig" => {
+                        eprintln!("Error: --emit=zig has been deprecated and removed along with the Zig AOT backend.");
+                        process::exit(1);
+                    }
                     "c" => emit_c = true,
                     other => {
                         eprintln!(
-                            "Error: unknown --emit kind '{}'. Supported: rust-crate, rs, zig, c",
+                            "Error: unknown --emit kind '{}'. Supported: rust-crate, rs, c",
                             other
                         );
                         process::exit(1);
@@ -1803,9 +1809,9 @@ fn build_command(args: &[String]) {
                     process::exit(1);
                 };
                 gas_metering = match val.to_ascii_lowercase().as_str() {
-                    "none" | "off" => lust::codegen_zig::aot::GasMetering::None,
-                    "loop-chunked" | "loop" => lust::codegen_zig::aot::GasMetering::LoopChunked,
-                    "exact" => lust::codegen_zig::aot::GasMetering::Exact,
+                    "none" | "off" => lust::aot::GasMetering::None,
+                    "loop-chunked" | "loop" => lust::aot::GasMetering::LoopChunked,
+                    "exact" => lust::aot::GasMetering::Exact,
                     other => {
                         eprintln!(
                             "Error: unknown --gas-metering mode '{}'. Supported: none, loop-chunked, exact",
@@ -1818,9 +1824,9 @@ fn build_command(args: &[String]) {
             opt if opt.starts_with("--gas-metering=") => {
                 let val = opt.strip_prefix("--gas-metering=").unwrap();
                 gas_metering = match val.to_ascii_lowercase().as_str() {
-                    "none" | "off" => lust::codegen_zig::aot::GasMetering::None,
-                    "loop-chunked" | "loop" => lust::codegen_zig::aot::GasMetering::LoopChunked,
-                    "exact" => lust::codegen_zig::aot::GasMetering::Exact,
+                    "none" | "off" => lust::aot::GasMetering::None,
+                    "loop-chunked" | "loop" => lust::aot::GasMetering::LoopChunked,
+                    "exact" => lust::aot::GasMetering::Exact,
                     other => {
                         eprintln!(
                             "Error: unknown --gas-metering mode '{}'. Supported: none, loop-chunked, exact",
@@ -1839,8 +1845,8 @@ fn build_command(args: &[String]) {
                 match val.parse::<u64>() {
                     Ok(v) => {
                         gas_limit = Some(v);
-                        if gas_metering == lust::codegen_zig::aot::GasMetering::None {
-                            gas_metering = lust::codegen_zig::aot::GasMetering::Exact;
+                        if gas_metering == lust::aot::GasMetering::None {
+                            gas_metering = lust::aot::GasMetering::Exact;
                         }
                     }
                     Err(_) => {
@@ -1854,8 +1860,8 @@ fn build_command(args: &[String]) {
                 match val.parse::<u64>() {
                     Ok(v) => {
                         gas_limit = Some(v);
-                        if gas_metering == lust::codegen_zig::aot::GasMetering::None {
-                            gas_metering = lust::codegen_zig::aot::GasMetering::Exact;
+                        if gas_metering == lust::aot::GasMetering::None {
+                            gas_metering = lust::aot::GasMetering::Exact;
                         }
                     }
                     Err(_) => {
@@ -1984,10 +1990,17 @@ fn build_command(args: &[String]) {
 
     let backend_lc = backend.to_ascii_lowercase();
     match backend_lc.as_str() {
-        "c" | "mir-c" | "zig" | "rust" | "mir-zig" | "mir" | "cranelift-aot" => {}
+        "c" | "mir-c" | "rust" | "mir" | "cranelift-aot" => {}
+        "zig" | "mir-zig" => {
+            eprintln!(
+                "Error: the Zig AOT backend ('{}') has been deprecated and removed. Use --backend rust or --backend c instead.",
+                backend
+            );
+            process::exit(1);
+        }
         other => {
             eprintln!(
-                "Error: unknown backend '{}'. Supported backends for build: c, mir-c, zig, rust, mir-zig, mir, cranelift-aot",
+                "Error: unknown backend '{}'. Supported backends for build: c, mir-c, rust, mir, cranelift-aot",
                 other
             );
             process::exit(1);
@@ -2014,30 +2027,60 @@ fn build_command(args: &[String]) {
         allow_ffi = config.capability_mask().allow_ffi;
     }
 
+    let mut binary_extensions: Vec<lust::aot::rust_emitter::RustBinaryExtension> = Vec::new();
+    #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
+    let mut build_dep_res: Option<DependencyResolution> = None;
+    #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
+    let mut build_prepared_rust: Vec<PreparedRustDependency> = Vec::new();
+
     #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
     {
         if !config.dependencies().is_empty() {
             if let Ok(dep_res) = resolve_dependencies(&config, project_dir) {
                 if let Ok(prepared) = prepare_rust_dependencies(&dep_res, project_dir) {
-                    for dep in prepared {
+                    for dep in &prepared {
                         // Only auto-link narrow C-ABI extensions into AOT binaries;
                         // VM-only `lust_extension_register` extensions aren't linkable in AOT.
-                        if lust::packages::load_and_verify_extension(&dep.build.library_path).is_ok() {
-                            link_libraries.push(dep.build.library_path);
+                        if let Ok(verified) = lust::packages::load_and_verify_extension(&dep.build.library_path) {
+                            let abs_path = fs::canonicalize(&dep.build.library_path)
+                                .unwrap_or_else(|_| dep.build.library_path.clone());
+                            binary_extensions.push(lust::aot::rust_emitter::RustBinaryExtension {
+                                module_name: verified.module_name,
+                                library_path: abs_path.to_string_lossy().into_owned(),
+                                exports: verified
+                                    .exports
+                                    .into_iter()
+                                    .map(|e| lust::aot::rust_emitter::RustBinaryExtensionExport {
+                                        name: e.name,
+                                        params: e.params,
+                                        return_type: e.return_type,
+                                    })
+                                    .collect(),
+                            });
+                            if !is_rust_backend {
+                                link_libraries.push(dep.build.library_path.clone());
+                            }
                         }
                     }
+                    build_prepared_rust = prepared;
                 }
+                build_dep_res = Some(dep_res);
             }
         }
     }
 
-    if !allow_ffi && (!link_libraries.is_empty() || !link_dirs.is_empty() || !link_crates.is_empty()) {
+    if !allow_ffi
+        && (!link_libraries.is_empty()
+            || !link_dirs.is_empty()
+            || !link_crates.is_empty()
+            || !binary_extensions.is_empty())
+    {
         eprintln!("Error: CapabilityDenied: external library linking requires 'ffi' capability");
         process::exit(1);
     }
 
-    let mut linked_rust_crates: Vec<lust::codegen_zig::aot::compiler::RustLinkedCrate> = Vec::new();
-    let mut rust_crate_deps: Vec<lust::codegen_zig::aot::compiler::RustCrateDependency> = Vec::new();
+    let mut linked_rust_crates: Vec<lust::aot::compiler::RustLinkedCrate> = Vec::new();
+    let mut rust_crate_deps: Vec<lust::aot::compiler::RustCrateDependency> = Vec::new();
 
     #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
     {
@@ -2065,7 +2108,7 @@ fn build_command(args: &[String]) {
                             process::exit(1);
                         }
                     };
-                    rust_crate_deps.push(lust::codegen_zig::aot::compiler::RustCrateDependency {
+                    rust_crate_deps.push(lust::aot::compiler::RustCrateDependency {
                         package_name,
                         crate_name,
                         path: crate_path.clone(),
@@ -2079,7 +2122,7 @@ fn build_command(args: &[String]) {
                     ) {
                         Ok(rlib) => {
                             linked_rust_crates.push(
-                                lust::codegen_zig::aot::compiler::RustLinkedCrate {
+                                lust::aot::compiler::RustLinkedCrate {
                                     crate_name: rlib.crate_name,
                                     rlib_path: rlib.rlib_path,
                                     dependency_dirs: rlib.dependency_dirs,
@@ -2112,18 +2155,71 @@ fn build_command(args: &[String]) {
             }
         }
 
+        let mut remaining_link_libs = Vec::new();
         for lib_path in &link_libraries {
             if let Err(err) = lust::packages::verify_external_library(lib_path, allow_ffi) {
                 eprintln!("Error: {}", err);
                 process::exit(1);
             }
+            if is_rust_backend
+                && let Ok(verified) = lust::packages::load_and_verify_extension(lib_path)
+            {
+                let abs_path = fs::canonicalize(lib_path).unwrap_or_else(|_| lib_path.clone());
+                if !binary_extensions.iter().any(|e| e.module_name == verified.module_name) {
+                    binary_extensions.push(lust::aot::rust_emitter::RustBinaryExtension {
+                        module_name: verified.module_name,
+                        library_path: abs_path.to_string_lossy().into_owned(),
+                        exports: verified
+                            .exports
+                            .into_iter()
+                            .map(|e| lust::aot::rust_emitter::RustBinaryExtensionExport {
+                                name: e.name,
+                                params: e.params,
+                                return_type: e.return_type,
+                            })
+                            .collect(),
+                    });
+                }
+            } else {
+                remaining_link_libs.push(lib_path.clone());
+            }
         }
+        link_libraries = remaining_link_libs;
     }
     if emit_header_requested && opts.emit_header.is_none() {
         opts.emit_header = Some(entry_path.with_extension("h"));
     }
 
     let mut loader = ModuleLoader::new(entry_path.parent().unwrap_or_else(|| Path::new(".")));
+    loader.set_config(config.clone());
+    #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
+    {
+        if let Some(ref resolution) = build_dep_res {
+            for dependency in resolution.lust() {
+                loader.add_module_root(
+                    dependency.name.clone(),
+                    dependency.module_root.clone(),
+                    dependency.root_module.clone(),
+                );
+                if let Some(alias) = &dependency.sanitized_name {
+                    loader.add_module_root(
+                        alias.clone(),
+                        dependency.module_root.clone(),
+                        dependency.root_module.clone(),
+                    );
+                }
+            }
+        }
+        for entry in &build_prepared_rust {
+            for root in &entry.stub_roots {
+                loader.add_module_root(root.prefix.clone(), root.directory.clone(), None);
+            }
+        }
+    }
+    for ext in &binary_extensions {
+        let export_names: Vec<String> = ext.exports.iter().map(|e| e.name.clone()).collect();
+        loader.register_external_module(ext.module_name.clone(), &export_names);
+    }
     let program = match loader.load_program_from_entry(&entry_arg) {
         Ok(p) => p,
         Err(e) => {
@@ -2141,13 +2237,13 @@ fn build_command(args: &[String]) {
     let is_library = emit_rust_crate
         || matches!(
             opts.target_kind,
-            lust::codegen_zig::BuildTargetKind::SharedLibrary
-                | lust::codegen_zig::BuildTargetKind::StaticLibrary
+            lust::aot::BuildTargetKind::SharedLibrary
+                | lust::aot::BuildTargetKind::StaticLibrary
         );
 
     if backend_lc == "c" && !is_library {
         let filtered_items = if opts.tree_shake {
-            lust::codegen_zig::tree_shake_items(&all_items, false)
+            lust::aot::tree_shake_items(&all_items, false)
         } else {
             all_items.clone()
         };
@@ -2218,13 +2314,13 @@ fn build_command(args: &[String]) {
         }
 
         let artifact_kind = match opts.target_kind {
-            lust::codegen_zig::BuildTargetKind::Executable => {
+            lust::aot::BuildTargetKind::Executable => {
                 lust::mir::c_backend::CArtifactKind::Executable
             }
-            lust::codegen_zig::BuildTargetKind::SharedLibrary => {
+            lust::aot::BuildTargetKind::SharedLibrary => {
                 lust::mir::c_backend::CArtifactKind::CDylib
             }
-            lust::codegen_zig::BuildTargetKind::StaticLibrary => {
+            lust::aot::BuildTargetKind::StaticLibrary => {
                 lust::mir::c_backend::CArtifactKind::StaticLib
             }
         };
@@ -2309,7 +2405,7 @@ fn build_command(args: &[String]) {
     }
 
     let filtered_items = if opts.tree_shake {
-        lust::codegen_zig::tree_shake_items(&all_items, is_library)
+        lust::aot::tree_shake_items(&all_items, is_library)
     } else {
         all_items.clone()
     };
@@ -2329,8 +2425,8 @@ fn build_command(args: &[String]) {
         "wasm"
     } else {
         match opts.target_kind {
-            lust::codegen_zig::BuildTargetKind::Executable => "",
-            lust::codegen_zig::BuildTargetKind::SharedLibrary => {
+            lust::aot::BuildTargetKind::Executable => "",
+            lust::aot::BuildTargetKind::SharedLibrary => {
                 if cfg!(target_os = "macos") {
                     "dylib"
                 } else if cfg!(target_os = "windows") {
@@ -2339,7 +2435,7 @@ fn build_command(args: &[String]) {
                     "so"
                 }
             }
-            lust::codegen_zig::BuildTargetKind::StaticLibrary => {
+            lust::aot::BuildTargetKind::StaticLibrary => {
                 if cfg!(target_os = "windows") {
                     "lib"
                 } else {
@@ -2377,7 +2473,7 @@ fn build_command(args: &[String]) {
             process::exit(1);
         }
 
-        let prepared_items = lust::codegen_zig::aot::prepare_items_for_mir(&filtered_items);
+        let prepared_items = lust::aot::prepare_items_for_mir(&filtered_items);
         let mir_module =
             match lust::mir::lowering::AstLowering::lower_module_items_with_native_queues(
                 "main_module",
@@ -2396,7 +2492,7 @@ fn build_command(args: &[String]) {
             .is_some_and(|e| e.eq_ignore_ascii_case("o") || e.eq_ignore_ascii_case("obj"));
 
         if wants_object_only {
-            match lust::codegen_zig::aot::compile_mir_to_object_file(
+            match lust::aot::compile_mir_to_object_file(
                 &mir_module,
                 &target_bin,
                 opts.target_triple.as_deref(),
@@ -2413,7 +2509,7 @@ fn build_command(args: &[String]) {
         }
 
         let obj_path = target_bin.with_extension("cranelift_aot.o");
-        if let Err(e) = lust::codegen_zig::aot::compile_mir_to_object_file(
+        if let Err(e) = lust::aot::compile_mir_to_object_file(
             &mir_module,
             &obj_path,
             opts.target_triple.as_deref(),
@@ -2533,6 +2629,15 @@ fn build_command(args: &[String]) {
         }
         let mut typechecker = TypeChecker::with_config(&config);
         typechecker.set_imports_by_module(imports_map);
+        for ext in &binary_extensions {
+            for exp in &ext.exports {
+                typechecker.register_binary_extension_function(
+                    format!("{}.{}", ext.module_name, exp.name),
+                    &exp.params,
+                    &exp.return_type,
+                );
+            }
+        }
         if let Err(e) = typechecker.check_program(&program.modules) {
             if json_diag {
                 eprint!(
@@ -2546,7 +2651,7 @@ fn build_command(args: &[String]) {
         }
 
         let mir_module =
-            match lust::codegen_zig::aot::compiler::prepare_and_lower_items_for_rust_aot(
+            match lust::aot::compiler::prepare_and_lower_items_for_rust_aot(
                 &filtered_items,
             ) {
                 Ok(m) => m,
@@ -2560,19 +2665,19 @@ fn build_command(args: &[String]) {
             || opts
                 .target_triple
                 .as_deref()
-                .is_some_and(lust::codegen_zig::aot::is_nostd_target);
+                .is_some_and(lust::aot::is_nostd_target);
 
-        let rust_opts = lust::codegen_zig::aot::RustCompileOptions {
-            aot: lust::codegen_zig::aot::AotCompileOptions {
+        let rust_opts = lust::aot::RustCompileOptions {
+            aot: lust::aot::AotCompileOptions {
                 target_kind: match opts.target_kind {
-                    lust::codegen_zig::BuildTargetKind::Executable => {
-                        lust::codegen_zig::aot::AotTargetKind::Executable
+                    lust::aot::BuildTargetKind::Executable => {
+                        lust::aot::AotTargetKind::Executable
                     }
-                    lust::codegen_zig::BuildTargetKind::SharedLibrary => {
-                        lust::codegen_zig::aot::AotTargetKind::SharedLibrary
+                    lust::aot::BuildTargetKind::SharedLibrary => {
+                        lust::aot::AotTargetKind::SharedLibrary
                     }
-                    lust::codegen_zig::BuildTargetKind::StaticLibrary => {
-                        lust::codegen_zig::aot::AotTargetKind::StaticLibrary
+                    lust::aot::BuildTargetKind::StaticLibrary => {
+                        lust::aot::AotTargetKind::StaticLibrary
                     }
                 },
                 release_mode: opts.release_mode.clone(),
@@ -2597,7 +2702,7 @@ fn build_command(args: &[String]) {
                 .and_then(|s| s.to_str())
                 .filter(|s| !s.is_empty())
                 .unwrap_or(stem);
-            match lust::codegen_zig::aot::AotCompiler::emit_rust_crate(
+            match lust::aot::AotCompiler::emit_rust_crate(
                 &mir_module,
                 &all_items,
                 &crate_out_dir,
@@ -2623,15 +2728,16 @@ fn build_command(args: &[String]) {
         }
 
         if emit_rs {
-            let interop = lust::codegen_zig::aot::rust_emitter::RustInteropOptions {
+            let interop = lust::aot::rust_emitter::RustInteropOptions {
                 linked_crates: linked_rust_crates
                     .iter()
                     .map(|c| c.crate_name.clone())
                     .collect(),
+                binary_extensions: binary_extensions.clone(),
                 emit_as_include_module: false,
                 export_public_api: is_library,
             };
-            let rust_source = match lust::codegen_zig::aot::AotCompiler::emit_rust_module_with_interop(
+            let rust_source = match lust::aot::AotCompiler::emit_rust_module_with_interop(
                 &mir_module,
                 &all_items,
                 &rust_opts,
@@ -2659,15 +2765,16 @@ fn build_command(args: &[String]) {
             return;
         }
 
-        let aot_links = lust::codegen_zig::aot::AotLinkOptions {
+        let aot_links = lust::aot::AotLinkOptions {
             link_libraries: link_libraries.clone(),
             link_dirs: link_dirs.clone(),
             allow_ffi,
         };
         let lto_thin = thin_lto || !linked_rust_crates.is_empty();
-        let rust_links = lust::codegen_zig::aot::compiler::RustLinkOptions {
+        let rust_links = lust::aot::compiler::RustLinkOptions {
             aot_links,
             linked_crates: linked_rust_crates,
+            binary_extensions,
             lto_thin,
             pgo_generate: pgo_generate.clone(),
             pgo_use: pgo_use.clone(),
@@ -2675,18 +2782,18 @@ fn build_command(args: &[String]) {
             aot_rt_rlib_override: aot_rt_rlib_override.clone(),
         };
 
-        match lust::codegen_zig::aot::AotCompiler::compile_module_rust_cross(
+        match lust::aot::AotCompiler::compile_module_rust_cross(
             &mir_module,
             &all_items,
             &target_bin,
             &rust_opts,
             &rust_links,
         ) {
-            Ok(lust::codegen_zig::aot::RustAotBuildOutcome::Compiled { artifact_path, .. }) => {
+            Ok(lust::aot::RustAotBuildOutcome::Compiled { artifact_path, .. }) => {
                 println!("Successfully built AOT artifact: {}", artifact_path.display());
                 return;
             }
-            Ok(lust::codegen_zig::aot::RustAotBuildOutcome::TargetStdlibNotInstalledOffline {
+            Ok(lust::aot::RustAotBuildOutcome::TargetStdlibNotInstalledOffline {
                 target,
                 generated_rs_path,
             }) => {
@@ -2704,7 +2811,7 @@ fn build_command(args: &[String]) {
     }
 
     if backend.to_ascii_lowercase() == "mir" {
-        let prepared_items = lust::codegen_zig::aot::prepare_items_for_mir(&filtered_items);
+        let prepared_items = lust::aot::prepare_items_for_mir(&filtered_items);
         let mir_module = match lust::mir::lowering::AstLowering::lower_module_items("main_module", &prepared_items) {
             Ok(m) => m,
             Err(e) => {
@@ -2714,11 +2821,11 @@ fn build_command(args: &[String]) {
         };
 
         if emit_c {
-            let emitter_opts = lust::codegen_zig::aot::c_emitter::CEmitterOptions {
+            let emitter_opts = lust::aot::c_emitter::CEmitterOptions {
                 is_library,
                 max_memory_bytes: opts.max_memory_bytes,
             };
-            let c_source = lust::codegen_zig::aot::c_emitter::emit_c_from_mir(&mir_module, &emitter_opts);
+            let c_source = lust::aot::c_emitter::emit_c_from_mir(&mir_module, &emitter_opts);
             let c_file = entry_path.with_extension("c");
             if let Err(e) = fs::write(&c_file, &c_source) {
                 eprintln!("Failed to write {}: {}", c_file.display(), e);
@@ -2728,11 +2835,11 @@ fn build_command(args: &[String]) {
             return;
         }
 
-        let aot_opts = lust::codegen_zig::aot::AotCompileOptions {
+        let aot_opts = lust::aot::AotCompileOptions {
             target_kind: match opts.target_kind {
-                lust::codegen_zig::BuildTargetKind::Executable => lust::codegen_zig::aot::AotTargetKind::Executable,
-                lust::codegen_zig::BuildTargetKind::SharedLibrary => lust::codegen_zig::aot::AotTargetKind::SharedLibrary,
-                lust::codegen_zig::BuildTargetKind::StaticLibrary => lust::codegen_zig::aot::AotTargetKind::StaticLibrary,
+                lust::aot::BuildTargetKind::Executable => lust::aot::AotTargetKind::Executable,
+                lust::aot::BuildTargetKind::SharedLibrary => lust::aot::AotTargetKind::SharedLibrary,
+                lust::aot::BuildTargetKind::StaticLibrary => lust::aot::AotTargetKind::StaticLibrary,
             },
             release_mode: opts.release_mode.clone(),
             strip: opts.strip,
@@ -2740,13 +2847,13 @@ fn build_command(args: &[String]) {
             target_triple: opts.target_triple.clone(),
         };
 
-        let aot_links = lust::codegen_zig::aot::AotLinkOptions {
+        let aot_links = lust::aot::AotLinkOptions {
             link_libraries: link_libraries.clone(),
             link_dirs: link_dirs.clone(),
             allow_ffi,
         };
 
-        match lust::codegen_zig::aot::AotCompiler::compile_module_with_links(
+        match lust::aot::AotCompiler::compile_module_with_links(
             &mir_module,
             &target_bin,
             &aot_opts,
@@ -2763,62 +2870,13 @@ fn build_command(args: &[String]) {
         }
     }
 
-    let runtime_opts = lust::codegen_zig::analyze_runtime_requirements(
-        &filtered_items,
-        is_library,
-        opts.max_memory_bytes,
-    );
-    let link_libc = runtime_opts.needs_print || runtime_opts.needs_io || runtime_opts.needs_os;
-
-    let mut codegen = lust::codegen_zig::ZigCodegen::with_options(runtime_opts);
-    let zig_source = match codegen.generate_program(&filtered_items) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("AOT Codegen error: {}", e);
-            process::exit(1);
-        }
-    };
-
-    let zig_file = entry_path.with_extension("zig");
-    if let Err(e) = fs::write(&zig_file, &zig_source) {
-        eprintln!("Failed to write {}: {}", zig_file.display(), e);
-        process::exit(1);
-    }
-
     if let Some(header_path) = &opts.emit_header {
-        let header_content = lust::codegen_zig::generate_c_header(&filtered_items);
+        let header_content = lust::aot::generate_c_header(&filtered_items);
         if let Err(e) = fs::write(header_path, header_content) {
             eprintln!("Failed to write C header {}: {}", header_path.display(), e);
             process::exit(1);
         }
         println!("Generated C header: {}", header_path.display());
-    }
-
-    if emit_zig {
-        println!("Generated Zig source: {}", zig_file.display());
-        return;
-    }
-
-    let zig_links = lust::codegen_zig::ZigLinkOptions {
-        link_libraries,
-        link_dirs,
-        allow_ffi,
-    };
-
-    match lust::codegen_zig::compile_zig_with_links(
-        &zig_file,
-        &target_bin,
-        &opts,
-        link_libc,
-        &zig_links,
-    ) {
-        Ok(bin) => {
-            println!("Successfully built AOT artifact: {}", bin.display());
-        }
-        Err(e) => {
-            eprintln!("{}", e);
-            process::exit(1);
-        }
     }
 }
 
@@ -3221,13 +3279,10 @@ fn run_file_rust_aot(filename: &str, pure_core: bool) {
         process::exit(1);
     }
 
-    let mut all_items = Vec::new();
-    for module in &program.modules {
-        all_items.extend(module.items.clone());
-    }
-    let filtered_items = lust::codegen_zig::tree_shake_items(&all_items, false);
+    let all_items = lust::modules::resolve_imports_for_aot(&program);
+    let filtered_items = lust::aot::tree_shake_items(&all_items, false);
     let mir_module =
-        match lust::codegen_zig::aot::compiler::prepare_and_lower_items_for_rust_aot(&filtered_items)
+        match lust::aot::compiler::prepare_and_lower_items_for_rust_aot(&filtered_items)
         {
             Ok(m) => m,
             Err(e) => {
@@ -3257,9 +3312,9 @@ fn run_file_rust_aot(filename: &str, pure_core: bool) {
         stem.to_string()
     });
 
-    let rust_opts = lust::codegen_zig::aot::RustCompileOptions {
-        aot: lust::codegen_zig::aot::AotCompileOptions::default(),
-        gas_metering: lust::codegen_zig::aot::GasMetering::None,
+    let rust_opts = lust::aot::RustCompileOptions {
+        aot: lust::aot::AotCompileOptions::default(),
+        gas_metering: lust::aot::GasMetering::None,
         gas_limit: None,
         pure_core,
         no_std: false,
@@ -3267,7 +3322,7 @@ fn run_file_rust_aot(filename: &str, pure_core: bool) {
     };
 
     let compiled_bin =
-        match lust::codegen_zig::aot::AotCompiler::compile_module_rust(&mir_module, &target_bin, &rust_opts) {
+        match lust::aot::AotCompiler::compile_module_rust(&mir_module, &target_bin, &rust_opts) {
             Ok(bin) => bin,
             Err(e) => {
                 eprintln!("{}", e);
@@ -3275,117 +3330,6 @@ fn run_file_rust_aot(filename: &str, pure_core: bool) {
                 process::exit(1);
             }
         };
-
-    let status = Command::new(&compiled_bin).status();
-    let _ = fs::remove_dir_all(&temp_dir);
-
-    match status {
-        Ok(s) => {
-            if let Some(code) = s.code() {
-                process::exit(code);
-            } else {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::process::ExitStatusExt;
-                    if let Some(sig) = s.signal() {
-                        process::exit(128 + sig);
-                    }
-                }
-                process::exit(1);
-            }
-        }
-        Err(e) => {
-            eprintln!("Failed to execute compiled binary: {}", e);
-            process::exit(1);
-        }
-    }
-}
-
-fn run_file_zig_aot(filename: &str) {
-    let entry_path = Path::new(filename);
-    let parent = entry_path.parent().unwrap_or_else(|| Path::new("."));
-    let mut loader = ModuleLoader::new(parent);
-    let program = match loader.load_program_from_entry(filename) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("Error loading program: {}", e);
-            process::exit(1);
-        }
-    };
-
-    let mut all_items = Vec::new();
-    for module in &program.modules {
-        all_items.extend(module.items.clone());
-    }
-
-    let is_library = false;
-    let filtered_items = lust::codegen_zig::tree_shake_items(&all_items, is_library);
-
-    let runtime_opts = lust::codegen_zig::analyze_runtime_requirements(
-        &filtered_items,
-        is_library,
-        None,
-    );
-    let link_libc = runtime_opts.needs_print || runtime_opts.needs_io || runtime_opts.needs_os;
-
-    let mut codegen = lust::codegen_zig::ZigCodegen::with_options(runtime_opts);
-    let zig_source = match codegen.generate_program(&filtered_items) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("AOT Codegen error: {}", e);
-            process::exit(1);
-        }
-    };
-
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let pid = process::id();
-    let temp_dir = env::temp_dir().join(format!("lust_run_zig_{}_{}", pid, nanos));
-    if let Err(e) = fs::create_dir_all(&temp_dir) {
-        eprintln!("Failed to create temporary directory: {}", e);
-        process::exit(1);
-    }
-
-    let stem = entry_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("script");
-    let zig_file = temp_dir.join(format!("{}.zig", stem));
-    if let Err(e) = fs::write(&zig_file, &zig_source) {
-        eprintln!("Failed to write {}: {}", zig_file.display(), e);
-        let _ = fs::remove_dir_all(&temp_dir);
-        process::exit(1);
-    }
-
-    let target_bin = temp_dir.join(if cfg!(target_os = "windows") {
-        format!("{}.exe", stem)
-    } else {
-        stem.to_string()
-    });
-
-    let opts = lust::codegen_zig::CompileOptions {
-        target_kind: lust::codegen_zig::BuildTargetKind::Executable,
-        release_mode: "ReleaseFast".to_string(),
-        emit_zig: false,
-        emit_header: None,
-        max_memory: None,
-        max_memory_bytes: None,
-        tree_shake: true,
-        strip: false,
-        target_triple: None,
-        cache_dir: None,
-    };
-
-    let compiled_bin = match lust::codegen_zig::compile_zig(&zig_file, &target_bin, &opts, link_libc) {
-        Ok(bin) => bin,
-        Err(e) => {
-            eprintln!("{}", e);
-            let _ = fs::remove_dir_all(&temp_dir);
-            process::exit(1);
-        }
-    };
 
     let status = Command::new(&compiled_bin).status();
     let _ = fs::remove_dir_all(&temp_dir);

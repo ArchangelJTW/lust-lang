@@ -1,8 +1,14 @@
+pub mod build;
 pub mod c_emitter;
 pub mod cfg_structurer;
 pub mod compiler;
 pub mod cranelift_object_backend;
 pub mod rust_emitter;
+
+pub use build::{
+    BuildTargetKind, CompileOptions, generate_c_header, parse_memory_size,
+    struct_c_abi_descriptor, tree_shake_items, verify_struct_c_abi_layout,
+};
 
 pub use c_emitter::{CEmitterOptions, emit_c_from_mir};
 pub use cfg_structurer::{

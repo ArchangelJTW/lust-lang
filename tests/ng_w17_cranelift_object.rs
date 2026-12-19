@@ -7,7 +7,7 @@
 #![cfg(feature = "std")]
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
-use lust::codegen_zig::aot::prepare_items_for_mir;
+use lust::aot::prepare_items_for_mir;
 use lust::intern::Interner;
 use lust::lexer::Lexer;
 use lust::mir::ir::MirModule;
@@ -31,7 +31,7 @@ fn lower_source_to_mir(module_name: &str, source: &str) -> MirModule {
 #[cfg(not(feature = "cranelift-aot"))]
 mod feature_off_regression {
     use super::lower_source_to_mir;
-    use lust::codegen_zig::aot::{
+    use lust::aot::{
         CRANELIFT_OBJECT_BACKEND_STATUS, CRANELIFT_OBJECT_BLOCKED_REASON,
         compile_mir_to_object_file, validate_mir_module_clif,
     };
@@ -69,11 +69,11 @@ mod cranelift_aot_object_tests {
         Architecture, BinaryFormat, File, Object, ObjectSection, ObjectSymbol, SymbolKind,
     };
     use lust::ast::Span;
-    use lust::codegen_zig::aot::cranelift_object_backend::{
+    use lust::aot::cranelift_object_backend::{
         CRANELIFT_OBJECT_BACKEND_STATUS, compile_mir_to_object_file,
         compile_mir_to_object_file_with_report, is_target_isa_compiled, validate_mir_module_clif,
     };
-    use lust::codegen_zig::aot::{
+    use lust::aot::{
         AotCompileOptions, AotTargetKind, RustCompileOptions, ensure_cached_aot_rt_rlib,
     };
     use lust::mir::cranelift_backend::{

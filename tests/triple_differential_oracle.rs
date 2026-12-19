@@ -21,7 +21,7 @@ use tempfile::tempdir;
 
 use lust::ast::Span;
 use lust::bytecode::{Compiler as BytecodeCompiler, Value};
-use lust::codegen_zig::aot::{
+use lust::aot::{
     AotCompileOptions, AotCompiler, AotTargetKind, GasMetering, RustCompileOptions,
     RustEmitterOptions, emit_rust_from_mir, ensure_cached_aot_rt_rlib, prepare_items_for_mir,
 };

@@ -1,13 +1,7 @@
 #![cfg(feature = "std")]
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
-use lust::{
-    EmbeddedProgram, Value,
-    codegen_zig::{ZigCodegen, analyze_runtime_requirements},
-    lexer::Lexer,
-    parser::Parser,
-};
-use std::process::Command;
+use lust::{EmbeddedProgram, Value};
 
 fn run_vm(source: &str, func: &str) -> lust::Result<Value> {
     let mut prog = EmbeddedProgram::builder()
@@ -15,34 +9,6 @@ fn run_vm(source: &str, func: &str) -> lust::Result<Value> {
         .entry_module("main")
         .compile()?;
     prog.vm_mut().call(&format!("main.{}", func), vec![])
-}
-
-fn run_zig(source: &str) {
-    let mut interner = lust::intern::Interner::new();
-    let tokens = Lexer::new(source, &mut interner).tokenize().expect("tokenize");
-    let items = Parser::new(tokens).parse().expect("parse");
-    let opts = analyze_runtime_requirements(&items, false, None);
-    let mut codegen = ZigCodegen::with_options(opts);
-    let zig_src = codegen.generate_program(&items).expect("generate_program");
-
-    let temp_dir = tempfile::tempdir().expect("tempdir");
-    let zig_path = temp_dir.path().join("main.zig");
-    std::fs::write(&zig_path, &zig_src).expect("write zig source");
-
-    let output = Command::new("zig")
-        .arg("run")
-        .arg(&zig_path)
-        .output()
-        .expect("zig run invocation");
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        panic!(
-            "Zig execution failed with status {}:\nSTDOUT:\n{}\nSTDERR:\n{}\nZIG SOURCE:\n{}",
-            output.status, stdout, stderr, zig_src
-        );
-    }
 }
 
 #[test]
@@ -74,19 +40,6 @@ fn test_precedence_and_associativity_vm() {
     assert_eq!(run_vm(source, "left_assoc_sub").unwrap(), Value::Int(5));
     assert_eq!(run_vm(source, "shift_and_add").unwrap(), Value::Int(8));
     assert_eq!(run_vm(source, "bitwise_and_or").unwrap(), Value::Int(2));
-}
-
-#[test]
-fn test_precedence_and_associativity_zig() {
-    let source = r#"
-        assert(-2 ^ 2 == -4)
-        assert(2 ^ 3 ^ 2 == 512)
-        assert(10 - 3 - 2 == 5)
-        assert(1 << 2 + 1 == 8)
-        assert((240 & 15 | 2) == 2)
-    "#;
-
-    run_zig(source);
 }
 
 #[test]
@@ -136,22 +89,6 @@ fn test_floor_division_and_modulo_vm() {
 }
 
 #[test]
-fn test_floor_division_and_modulo_zig() {
-    let source = r#"
-        assert(7 // 2 == 3)
-        assert(-7 // 2 == -4)
-        assert(7 // -2 == -4)
-        assert(-7 // -2 == 3)
-        assert(-7 % 2 == -1)
-        assert(7 % -2 == 1)
-        assert(7.5 // 2.0 == 3.0)
-        assert(-7.5 // 2.0 == -4.0)
-    "#;
-
-    run_zig(source);
-}
-
-#[test]
 fn test_bitwise_operators_vm() {
     let source = r#"
         function bit_and(): int
@@ -190,21 +127,6 @@ fn test_bitwise_operators_vm() {
     assert_eq!(run_vm(source, "bit_not").unwrap(), Value::Int(-1));
     assert_eq!(run_vm(source, "shl").unwrap(), Value::Int(1024));
     assert_eq!(run_vm(source, "shr_arithmetic").unwrap(), Value::Int(-4));
-}
-
-#[test]
-fn test_bitwise_operators_zig() {
-    let source = r#"
-        assert(240 & 60 == 48)
-        assert(240 | 15 == 255)
-        assert(255 ^^ 15 == 240)
-        assert(255 ~ 15 == 240)
-        assert(~0 == -1)
-        assert(1 << 10 == 1024)
-        assert(-16 >> 2 == -4)
-    "#;
-
-    run_zig(source);
 }
 
 #[test]
@@ -249,78 +171,6 @@ fn test_compound_assignments_vm() {
     assert_eq!(run_vm(source, "test_local_compound").unwrap(), Value::Int(3));
     assert_eq!(run_vm(source, "test_field_compound").unwrap(), Value::Int(49));
     assert_eq!(run_vm(source, "test_index_compound").unwrap(), Value::Int(15));
-}
-
-#[test]
-fn test_compound_assignments_zig() {
-    let source = r#"
-        struct Counter
-            count: int
-        end
-
-        local x: int = 10
-        x += 5
-        x -= 3
-        x *= 2
-        x //= 5
-        x ^= 2
-        x &= 7
-        x |= 16
-        x ^^= 3
-        x <<= 2
-        x >>= 1
-        x %= 5
-        assert(x == 3)
-
-        local c = Counter { count = 10 }
-        c.count += 5
-        c.count //= 2
-        c.count ^= 2
-        assert(c.count == 49)
-
-        local arr = [10, 20, 30]
-        arr[1] += 10
-        arr[1] //= 2
-        assert(arr[1] == 15)
-    "#;
-
-    run_zig(source);
-}
-
-#[test]
-fn test_table_and_string_methods_zig() {
-    let source = r#"
-        local t = [10, 20, 30]
-        table.insert(t, 40)
-        assert(table.len(t) == 4)
-        local popped = table.remove(t)
-        assert(popped == 40)
-        assert(table.len(t) == 3)
-
-        table.insert(t, 0, 5)
-        assert(t[0] == 5)
-        local removed = table.remove(t, 0)
-        assert(removed == 5)
-
-        local joined = table.concat(t, "-")
-        assert(string.len(joined) == 8)
-
-        local s = "hello world"
-        local sub = string.slice(s, 0, 5)
-        assert(string.len(sub) == 5)
-        assert(string.contains(sub, "hello"))
-
-        local idx = string.index_of(s, "world")
-        assert(idx != null)
-
-        local sum = 0
-        for i, v in ipairs(t) do
-            sum += v
-        end
-        assert(sum == 60)
-    "#;
-
-    run_zig(source);
 }
 
 #[test]

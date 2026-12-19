@@ -14,10 +14,10 @@ use tempfile::tempdir;
 
 use lust::ast::{ExprKind, Item, ItemKind, StmtKind};
 use lust::bytecode::Value;
-use lust::codegen_zig::aot::rust_emitter::{
+use lust::aot::rust_emitter::{
     HandlerArmTailKind, classify_handler_arm_expr, emit_rust_from_mir_with_ast,
 };
-use lust::codegen_zig::aot::{
+use lust::aot::{
     AotCompileOptions, AotCompiler, AotTargetKind, RustCompileOptions, ensure_cached_aot_rt_rlib,
     prepare_items_for_mir,
 };

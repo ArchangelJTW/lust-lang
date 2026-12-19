@@ -570,10 +570,18 @@ pub struct LustExtManifestV1Raw {
     pub exports_len: usize,
 }
 
+#[derive(Debug, Clone)]
+pub struct VerifiedExtensionExport {
+    pub name: String,
+    pub params: Vec<String>,
+    pub return_type: String,
+}
+
 pub struct VerifiedExtension {
     pub module_name: String,
     pub abi_version: u32,
     pub exports_len: usize,
+    pub exports: Vec<VerifiedExtensionExport>,
     pub library: Library,
 }
 
@@ -758,10 +766,46 @@ pub fn load_and_verify_extension(dylib_path: &Path) -> Result<VerifiedExtension,
         .to_string_lossy()
         .into_owned();
 
+    let mut exports = Vec::with_capacity(manifest.exports_len);
+    if !manifest.exports.is_null() && manifest.exports_len > 0 {
+        let slice = unsafe { std::slice::from_raw_parts(manifest.exports, manifest.exports_len) };
+        for exp in slice {
+            let name = unsafe { std::ffi::CStr::from_ptr(exp.name) }
+                .to_string_lossy()
+                .into_owned();
+            let return_type = if exp.return_type.is_null() {
+                "unit".to_string()
+            } else {
+                unsafe { std::ffi::CStr::from_ptr(exp.return_type) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            let mut params = Vec::with_capacity(exp.params_len);
+            if !exp.params.is_null() && exp.params_len > 0 {
+                let p_slice = unsafe { std::slice::from_raw_parts(exp.params, exp.params_len) };
+                for &p_ptr in p_slice {
+                    if !p_ptr.is_null() {
+                        params.push(
+                            unsafe { std::ffi::CStr::from_ptr(p_ptr) }
+                                .to_string_lossy()
+                                .into_owned(),
+                        );
+                    }
+                }
+            }
+            exports.push(VerifiedExtensionExport {
+                name,
+                params,
+                return_type,
+            });
+        }
+    }
+
     Ok(VerifiedExtension {
         module_name: mod_name,
         abi_version: manifest.abi_version,
         exports_len: manifest.exports_len,
+        exports,
         library: lib,
     })
 }

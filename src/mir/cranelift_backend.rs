@@ -5304,6 +5304,88 @@ pub mod jit_engine {
         }
     }
 
+    /// Emits a cold deopt local capture sequence that snapshots every live SSA variable
+    /// into a stack buffer *before* calling `init_deopt_fn` or `record_deopt_local_fn`.
+    /// This keeps live loop-carried variables (especially XMM floats on x86_64) from
+    /// crossing any C-ABI call inside the cold deopt block, preventing regalloc2 from
+    /// spilling them inside the hot loop.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_cold_deopt_capture(
+        builder: &mut FunctionBuilder,
+        init_deopt_fn: FuncRef,
+        record_deopt_local_fn: FuncRef,
+        target_block_idx: usize,
+        live_locals: &[LocalId],
+        local_vars: &[Variable],
+        stack_slots: &hashbrown::HashMap<usize, StackSlot>,
+        locals: &[LocalDecl],
+        pending_vec_reduction: Option<(LocalId, Variable, Variable)>,
+    ) {
+        let valid_locals: Vec<LocalId> = live_locals
+            .iter()
+            .copied()
+            .filter(|loc_id| loc_id.0 < local_vars.len())
+            .collect();
+        let snap_slot = if valid_locals.is_empty() {
+            None
+        } else {
+            let slot = builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                (valid_locals.len() * 8) as u32,
+                3,
+            ));
+            for (idx, &loc_id) in valid_locals.iter().enumerate() {
+                let cur_val = if let Some(&lslot) = stack_slots.get(&loc_id.0) {
+                    let mir_ty = locals
+                        .get(loc_id.0)
+                        .map(|l| l.ty.clone())
+                        .unwrap_or(MirType::Int);
+                    let clif_ty = mir_to_clif_type(&mir_ty).unwrap_or(types::I64);
+                    builder.ins().stack_load(types::I64, clif_ty, lslot, 0)
+                } else {
+                    builder.use_var(local_vars[loc_id.0])
+                };
+                let val_ty = builder.func.dfg.value_type(cur_val);
+                let val_i64 = if val_ty == types::I8 {
+                    builder.ins().uextend(types::I64, cur_val)
+                } else if val_ty == types::F64 {
+                    builder
+                        .ins()
+                        .bitcast(types::I64, MemFlagsData::new(), cur_val)
+                } else {
+                    cur_val
+                };
+                let val_i64 = if let Some((acc_id, vacc0, vacc1)) = pending_vec_reduction
+                    && loc_id == acc_id
+                {
+                    let lane_sum = fold_vec_acc_lanes(builder, vacc0, vacc1);
+                    builder.ins().iadd(val_i64, lane_sum)
+                } else {
+                    val_i64
+                };
+                builder
+                    .ins()
+                    .stack_store(types::I64, val_i64, slot, (idx * 8) as i32);
+            }
+            Some(slot)
+        };
+
+        let target_pc_val = builder.ins().iconst(types::I64, target_block_idx as i64);
+        builder.ins().call(init_deopt_fn, &[target_pc_val]);
+        if let Some(slot) = snap_slot {
+            for (idx, &loc_id) in valid_locals.iter().enumerate() {
+                let pc_val = builder.ins().iconst(types::I64, target_block_idx as i64);
+                let loc_idx_val = builder.ins().iconst(types::I64, loc_id.0 as i64);
+                let val_i64 = builder
+                    .ins()
+                    .stack_load(types::I64, types::I64, slot, (idx * 8) as i32);
+                builder
+                    .ins()
+                    .call(record_deopt_local_fn, &[pc_val, loc_idx_val, val_i64]);
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_safepoint_check(
         builder: &mut FunctionBuilder,
@@ -5394,38 +5476,17 @@ pub mod jit_engine {
         builder.ins().brif(is_deopt, deopt_capture_bb, &[], raw_emergency_exit_bb, &[]);
 
         builder.switch_to_block(deopt_capture_bb);
-        let target_pc_val = builder.ins().iconst(types::I64, target_block_idx as i64);
-        builder.ins().call(init_deopt_fn, &[target_pc_val]);
-        for &loc_id in live_locals {
-            if loc_id.0 < local_vars.len() {
-                let loc_idx_val = builder.ins().iconst(types::I64, loc_id.0 as i64);
-                let cur_val = if let Some(&slot) = stack_slots.get(&loc_id.0) {
-                    let mir_ty = locals.get(loc_id.0).map(|l| l.ty.clone()).unwrap_or(MirType::Int);
-                    let clif_ty = mir_to_clif_type(&mir_ty).unwrap_or(types::I64);
-                    builder.ins().stack_load(types::I64, clif_ty, slot, 0)
-                } else {
-                    builder.use_var(local_vars[loc_id.0])
-                };
-                let val_ty = builder.func.dfg.value_type(cur_val);
-                let val_i64 = if val_ty == types::I8 {
-                    builder.ins().uextend(types::I64, cur_val)
-                } else if val_ty == types::F64 {
-                    builder.ins().bitcast(types::I64, MemFlagsData::new(), cur_val)
-                } else {
-                    cur_val
-                };
-                // Fold pending SIMD reduction vector lanes only on the cold deopt edge so the hot loop stays untouched.
-                let val_i64 = if let Some((acc_id, vacc0, vacc1)) = pending_vec_reduction
-                    && loc_id == acc_id
-                {
-                    let lane_sum = fold_vec_acc_lanes(builder, vacc0, vacc1);
-                    builder.ins().iadd(val_i64, lane_sum)
-                } else {
-                    val_i64
-                };
-                builder.ins().call(record_deopt_local_fn, &[target_pc_val, loc_idx_val, val_i64]);
-            }
-        }
+        emit_cold_deopt_capture(
+            builder,
+            init_deopt_fn,
+            record_deopt_local_fn,
+            target_block_idx,
+            live_locals,
+            local_vars,
+            stack_slots,
+            locals,
+            pending_vec_reduction,
+        );
         builder.ins().jump(raw_emergency_exit_bb, &[]);
 
         builder.switch_to_block(cont_bb);
@@ -5588,34 +5649,17 @@ pub mod jit_engine {
             .brif(is_deopt, deopt_capture_bb, &[], raw_emergency_exit_bb, &[]);
 
         builder.switch_to_block(deopt_capture_bb);
-        let target_pc_val = builder.ins().iconst(types::I64, target_block_idx as i64);
-        builder.ins().call(init_deopt_fn, &[target_pc_val]);
-        for &loc_id in live_locals {
-            if loc_id.0 < local_vars.len() {
-                let loc_idx_val = builder.ins().iconst(types::I64, loc_id.0 as i64);
-                let cur_val = if let Some(&slot) = stack_slots.get(&loc_id.0) {
-                    let mir_ty = locals
-                        .get(loc_id.0)
-                        .map(|l| l.ty.clone())
-                        .unwrap_or(MirType::Int);
-                    let clif_ty = mir_to_clif_type(&mir_ty).unwrap_or(types::I64);
-                    builder.ins().stack_load(types::I64, clif_ty, slot, 0)
-                } else {
-                    builder.use_var(local_vars[loc_id.0])
-                };
-                let val_ty = builder.func.dfg.value_type(cur_val);
-                let val_i64 = if val_ty == types::I8 {
-                    builder.ins().uextend(types::I64, cur_val)
-                } else if val_ty == types::F64 {
-                    builder.ins().bitcast(types::I64, MemFlagsData::new(), cur_val)
-                } else {
-                    cur_val
-                };
-                builder
-                    .ins()
-                    .call(record_deopt_local_fn, &[target_pc_val, loc_idx_val, val_i64]);
-            }
-        }
+        emit_cold_deopt_capture(
+            builder,
+            init_deopt_fn,
+            record_deopt_local_fn,
+            target_block_idx,
+            live_locals,
+            local_vars,
+            stack_slots,
+            locals,
+            None,
+        );
         builder.ins().jump(raw_emergency_exit_bb, &[]);
 
         // Gas check (2-instruction iadd_imm_s + icmp_imm_s since 0 < amt <= 1024).
@@ -5765,34 +5809,17 @@ pub mod jit_engine {
             .brif(is_deopt, deopt_bb, &[], raw_emergency_exit_bb, &[]);
 
         builder.switch_to_block(deopt_bb);
-        let target_pc_val = builder.ins().iconst(types::I64, target_block_idx as i64);
-        builder.ins().call(init_deopt_fn, &[target_pc_val]);
-        for &loc_id in live_locals {
-            if loc_id.0 < local_vars.len() {
-                let loc_idx_val = builder.ins().iconst(types::I64, loc_id.0 as i64);
-                let cur_val = if let Some(&slot) = stack_slots.get(&loc_id.0) {
-                    let mir_ty = locals
-                        .get(loc_id.0)
-                        .map(|l| l.ty.clone())
-                        .unwrap_or(MirType::Int);
-                    let clif_ty = mir_to_clif_type(&mir_ty).unwrap_or(types::I64);
-                    builder.ins().stack_load(types::I64, clif_ty, slot, 0)
-                } else {
-                    builder.use_var(local_vars[loc_id.0])
-                };
-                let val_ty = builder.func.dfg.value_type(cur_val);
-                let val_i64 = if val_ty == types::I8 {
-                    builder.ins().uextend(types::I64, cur_val)
-                } else if val_ty == types::F64 {
-                    builder.ins().bitcast(types::I64, MemFlagsData::new(), cur_val)
-                } else {
-                    cur_val
-                };
-                builder
-                    .ins()
-                    .call(record_deopt_local_fn, &[target_pc_val, loc_idx_val, val_i64]);
-            }
-        }
+        emit_cold_deopt_capture(
+            builder,
+            init_deopt_fn,
+            record_deopt_local_fn,
+            target_block_idx,
+            live_locals,
+            local_vars,
+            stack_slots,
+            locals,
+            None,
+        );
         builder.ins().jump(raw_emergency_exit_bb, &[]);
 
         builder.switch_to_block(cont_bb);
@@ -8550,7 +8577,7 @@ pub mod jit_engine {
             // F64 locals/returns so AArch64 AAPCS64 default clobbers (`v0..v31`) never spill
             // loop-carried floats on hot iterations.
             let target_supports_preserve_all =
-                matches!(self.module.isa().name(), "aarch64" | "x86_64");
+                matches!(self.module.isa().name(), "aarch64" | "x64" | "x86_64");
             let use_preserve_all_slow = target_supports_preserve_all
                 && (mir_fn.locals.iter().any(|l| matches!(l.ty, MirType::Float))
                     || matches!(mir_fn.signature.return_type, MirType::Float));
@@ -12216,7 +12243,6 @@ pub mod jit_engine {
                                             }
                                         }
                                     };
-                                    let target_pc_val = builder.ins().iconst(types::I64, b_idx as i64);
                                     let init_deopt_at_terminator_fn = Self::declare_ext_fn(
                                         &mut self.module,
                                         &mut builder.func,
@@ -12225,28 +12251,17 @@ pub mod jit_engine {
                                         &[types::I64],
                                         None,
                                     )?;
-                                    builder.ins().call(init_deopt_at_terminator_fn, &[target_pc_val]);
-                                    for &loc_id in locals_to_record {
-                                        if loc_id.0 < local_vars.len() {
-                                            let loc_idx_val = builder.ins().iconst(types::I64, loc_id.0 as i64);
-                                            let cur_val = if let Some(&slot) = stack_slots.get(&loc_id.0) {
-                                                let mir_ty = mir_fn.locals.get(loc_id.0).map(|l| l.ty.clone()).unwrap_or(MirType::Int);
-                                                let clif_ty = mir_to_clif_type(&mir_ty).unwrap_or(types::I64);
-                                                builder.ins().stack_load(types::I64, clif_ty, slot, 0)
-                                            } else {
-                                                builder.use_var(local_vars[loc_id.0])
-                                            };
-                                            let val_ty = builder.func.dfg.value_type(cur_val);
-                                            let val_i64 = if val_ty == types::I8 {
-                                                builder.ins().uextend(types::I64, cur_val)
-                                            } else if val_ty == types::F64 {
-                                                builder.ins().bitcast(types::I64, MemFlagsData::new(), cur_val)
-                                            } else {
-                                                cur_val
-                                            };
-                                            builder.ins().call(record_deopt_local_fn, &[target_pc_val, loc_idx_val, val_i64]);
-                                        }
-                                    }
+                                    emit_cold_deopt_capture(
+                                        &mut builder,
+                                        init_deopt_at_terminator_fn,
+                                        record_deopt_local_fn,
+                                        b_idx,
+                                        locals_to_record,
+                                        &local_vars,
+                                        &stack_slots,
+                                        &mir_fn.locals,
+                                        None,
+                                    );
                                     let deopt_status_val = builder.ins().iconst(types::I64, MIR_STATUS_DEOPT);
                                     builder.ins().call(status_set_fn, &[deopt_status_val]);
                                     builder.ins().jump(emergency_exit_bb, &[]);
